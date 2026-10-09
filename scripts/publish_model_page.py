@@ -9,13 +9,15 @@ Inputs (mounted by the Argo step under /in):
   /in/trivy.json                scan-image
   /in/tune/best_config.json     tune
   /in/tune/trials.json          tune
-  /in/security/summary.json     eval-security
-  /in/intelligence/summary.json eval-intelligence
-  /in/perf/summary.json         bench-perf
+  /in/security/                 eval-security: summary.json + garak report.jsonl, hitlog, html
+  /in/intelligence/             eval-intelligence: summary.json, scores, lm-eval per-sample
+                                 logs, domain_samples.json (answers + judge verdicts)
+  /in/perf/                     bench-perf: summary.json + full GuideLLM report
+  (the eval/bench directories are copied whole into raw/ as evidence)
 
 Outputs:
   s3://<bucket>/model-pages/<model_slug>/runs/<workflow>/<step>.json  (append-only envelopes)
-  s3://<bucket>/model-pages/<model_slug>/raw/<workflow>/<step>/<file>      (raw evidence)
+  s3://<bucket>/model-pages/<model_slug>/raw/<workflow>/<step>/<path>      (raw evidence, full tool output)
   s3://<bucket>/model-pages/<model_slug>/index.json                    (page data, all runs)
   <docs repo>/models/<model_slug>.md                                   (rendered page, via PR)
   Model registry: RegisteredModel / ModelVersion(variant) + custom properties
@@ -31,6 +33,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -51,8 +54,9 @@ def sha256_file(p: Path) -> str:
 
 
 def load(p: str):
+    # is_file, not exists: Argo materialises a missing optional S3 input as an empty directory
     path = Path(p)
-    return json.loads(path.read_text()) if path.exists() else None
+    return json.loads(path.read_text()) if path.is_file() else None
 
 
 def slug(s: str) -> str:
@@ -89,7 +93,7 @@ def envelope(step, ctx, tool, verdict, metrics, findings=None, baseline=None, ar
 
 def art(name, local, ctx, step):
     p = Path(local)
-    if not p.exists():
+    if not p.is_file():
         return []
     return [{
         "name": name,
@@ -97,6 +101,27 @@ def art(name, local, ctx, step):
         "sha256": sha256_file(p),
         "_local": str(p),
     }]
+
+
+def art_dir(local_dir, ctx, step):
+    """Every file of a step's output directory, keyed by its path relative to it, so the
+    model page keeps the full tool output (garak report/hitlog, lm-eval per-sample logs,
+    judge verdicts, GuideLLM report), not just the summary. Argo's artifact repository
+    is keyed by workflow and pod names and is not a durable home for evidence."""
+    root = Path(local_dir)
+    if not root.is_dir():
+        return []
+    out = []
+    for p in sorted(x for x in root.rglob("*") if x.is_file()):
+        rel = p.relative_to(root).as_posix()
+        out.append({
+            "name": rel,
+            "uri": f"s3://{ctx['bucket']}/{ctx['prefix']}/raw/{ctx['workflow']}/{step}/{rel}",
+            "sha256": sha256_file(p),
+            "bytes": p.stat().st_size,
+            "_local": str(p),
+        })
+    return out
 
 
 def adapt_scan(ctx):
@@ -118,13 +143,22 @@ def adapt_trivy(ctx):
     raw = load("/in/trivy.json")
     if raw is None:
         return None
-    sev = {}
+    sev, fixable_critical, unfixed_critical = {}, [], []
     for r in raw.get("Results", []):
         for v in r.get("Vulnerabilities", []) or []:
             sev[v["Severity"]] = sev.get(v["Severity"], 0) + 1
+            if v["Severity"] == "CRITICAL":
+                (fixable_critical if v.get("FixedVersion") else unfixed_critical).append(
+                    f"{v['VulnerabilityID']} {v['PkgName']}")
+    # Same rule as the scan-image gate (--ignore-unfixed): only a CRITICAL with an
+    # available fix fails; unfixed ones are listed for the reviewer.
     return envelope("scan-image", ctx, {"name": "trivy"},
-                    "fail" if sev.get("CRITICAL") else "pass",
-                    {f"vuln_{k.lower()}": n for k, n in sev.items()},
+                    "fail" if fixable_critical else "pass",
+                    {**{f"vuln_{k.lower()}": n for k, n in sev.items()},
+                     "critical_fixable": len(fixable_critical),
+                     "critical_unfixed": len(unfixed_critical)},
+                    findings=[f"CRITICAL (fix available): {x}" for x in fixable_critical]
+                    + [f"WARN CRITICAL (no fix yet): {x}" for x in unfixed_critical],
                     artifacts=art("trivy", "/in/trivy.json", ctx, "scan-image"))
 
 
@@ -143,7 +177,7 @@ def adapt_tune(ctx):
     }
 
 
-def adapt_summary(step, path, tool, metric_keys, ctx):
+def adapt_summary(step, path, tool, metric_keys, ctx, evidence_dir=None):
     s = load(path)
     if s is None:
         return None
@@ -157,7 +191,8 @@ def adapt_summary(step, path, tool, metric_keys, ctx):
     return envelope(step, ctx, tool, s.get("verdict", "pass"), metrics,
                     findings=s.get("findings", []) + s.get("failures", []) + s.get("warnings", []),
                     baseline=s.get("baseline") or s.get("baseline_asr") or {},
-                    artifacts=art("summary", path, ctx, step))
+                    artifacts=art_dir(evidence_dir, ctx, step) if evidence_dir
+                    else art("summary", path, ctx, step))
 
 
 # ------------------------------------------------------------------ storage
@@ -258,19 +293,41 @@ def update_registry(ctx, envelopes):
 
 
 # ------------------------------------------------------------------ lifecycle status
-def set_status(ctx, status, note):
-    """Lifecycle update after the page was published (e.g. hprd -> prod, prod -> rolled_back).
-    Updates the registry version and appends an event to index.json; the page
-    re-renders from index.json."""
+def set_status(ctx, status, note, only_if=None):
+    """Lifecycle update after the page was published (e.g. hprd -> prod, prod -> rolled_back,
+    hprd -> withdrawn). Updates the registry version and appends an event to index.json;
+    the page re-renders from index.json.
+
+    The run (and its variant) is looked up in index.json by workflow name, so the exit
+    handler can call this without the tune outputs. Returns None (no-op) when this
+    workflow never published a page, or when only_if is set and the run's current
+    status differs (e.g. never turn rolled_back into withdrawn)."""
     s3 = boto3.client("s3", endpoint_url=os.environ.get("S3_ENDPOINT"))
     b, pfx = ctx["bucket"], ctx["prefix"]
-    index = json.loads(s3.get_object(Bucket=b, Key=f"{pfx}/index.json")["Body"].read())
+    try:
+        index = json.loads(s3.get_object(Bucket=b, Key=f"{pfx}/index.json")["Body"].read())
+    except s3.exceptions.NoSuchKey:
+        index = {"runs": []}
+    run = next((r for r in reversed(index["runs"]) if r["workflow"] == ctx["workflow"]), None)
+    if run is None:
+        print(f"{ctx['workflow']} published no model page: nothing to update")
+        return None
+    if only_if and run["status"] != only_if:
+        print(f"{ctx['workflow']} is '{run['status']}', not '{only_if}': left unchanged")
+        return None
+    ctx["variant_id"] = run["variant_id"]
+
     event = {"at": now(), "workflow": ctx["workflow"], "variant_id": ctx["variant_id"],
              "status": status, "note": note}
     index.setdefault("events", []).append(event)
-    for r in index["runs"]:
-        if r["workflow"] == ctx["workflow"]:
-            r["status"] = status
+    if status == "prod":
+        # one prod release per model: the run it replaces is superseded, not "prod" forever
+        for r in index["runs"]:
+            if r is not run and r["status"] == "prod":
+                r["status"] = "superseded"
+                index["events"].append({**event, "workflow": r["workflow"], "variant_id": r["variant_id"],
+                                        "status": "superseded", "note": f"replaced by {ctx['workflow']}"})
+    run["status"] = status
     put_s3(s3, b, f"{pfx}/index.json", json.dumps(index, indent=2))
 
     if os.environ.get("MODEL_REGISTRY_URL"):
@@ -278,10 +335,24 @@ def set_status(ctx, status, note):
         v = find_version(rm["id"], ctx["variant_id"]) if rm else None
         if not v:
             raise RuntimeError(f"variant {ctx['variant_id']} not registered; publish first")
-        registry_call("PATCH", f"/model_versions/{v['id']}",
-                      {"customProperties": props({"lifecycle_status": status,
-                                                  "lifecycle_updated": event["at"]})})
+        # PATCH replaces the whole customProperties map: merge, or the verdicts,
+        # digest and page link recorded at publish time are wiped.
+        merged = {**(v.get("customProperties") or {}),
+                  **props({"lifecycle_status": variant_status(index, ctx["variant_id"], status),
+                           "lifecycle_updated": event["at"]})}
+        registry_call("PATCH", f"/model_versions/{v['id']}", {"customProperties": merged})
     return index
+
+
+def variant_status(index, variant, fallback):
+    """The registry tracks a VARIANT, which several runs can share (same weights, runtime,
+    config, GPU). Its status is derived from all of them, so withdrawing one run's HPRD
+    candidate cannot mark a variant that another run put in prod as withdrawn."""
+    statuses = {r["status"] for r in index["runs"] if r["variant_id"] == variant}
+    for live in ("prod", "hprd"):
+        if live in statuses:
+            return live
+    return fallback
 
 
 # ------------------------------------------------------------------ page
@@ -289,6 +360,13 @@ def fmt(v):
     if isinstance(v, float):
         return f"{v:.4g}"
     return str(v)
+
+
+def human(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
 
 
 def render_page(ctx, index) -> str:
@@ -329,7 +407,8 @@ def render_page(ctx, index) -> str:
             L.append("")
         if d["artifacts"]:
             L.append("Evidence:\n")
-            L += [f"- `{a['name']}` — {a['uri']} (sha256 `{a['sha256'][:12]}…`)" for a in d["artifacts"]]
+            L += [f"- `{a['name']}`{' (' + human(a['bytes']) + ')' if a.get('bytes') else ''} — {a['uri']}"
+                  f" (sha256 `{a['sha256'][:12]}…`)" for a in d["artifacts"]]
             L.append("")
 
     if index.get("events"):
@@ -348,13 +427,14 @@ def render_page(ctx, index) -> str:
 
 
 def publish_page(ctx, markdown: str):
-    repo = Path("/tmp/docs")
+    repo = Path(tempfile.mkdtemp(prefix="docs-"))     # fresh clone per publish
     subprocess.run(["git", "clone", "--depth", "1", os.environ["DOCS_REPO_URL"], str(repo)], check=True)
     page = repo / "models" / f"{ctx['model_slug']}.md"
     page.parent.mkdir(parents=True, exist_ok=True)
     page.write_text(markdown)
     # unique per publish: the same run publishes again on status changes (prod, rollback)
-    branch = f"model-page/{ctx['model_slug']}/{ctx['workflow']}-{dt.datetime.now(dt.timezone.utc):%Y%m%d%H%M%S}"
+    stamp = f"{dt.datetime.now(dt.timezone.utc):%Y%m%d%H%M%S}-{os.urandom(3).hex()}"   # unique even within a second
+    branch = f"model-page/{ctx['model_slug']}/{ctx['workflow']}-{stamp}"
     for cmd in (["checkout", "-b", branch], ["add", str(page)],
                 ["-c", "user.name=model-onboarding", "-c", "user.email=noreply@internal",
                  "commit", "-m", f"model page: {ctx['model_id']} ({ctx['workflow']})"],
@@ -368,8 +448,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--hf-repo", required=True)
     p.add_argument("--hf-revision", required=True)
-    p.add_argument("--runtime-digest", required=True)
-    p.add_argument("--gpu-profile", required=True)
+    p.add_argument("--runtime-digest", default="", help="required to publish; unused with --set-status")
+    p.add_argument("--gpu-profile", default="")
     p.add_argument("--workflow", required=True)
     p.add_argument("--status", default="hprd", help="lifecycle status after this run")
     p.add_argument("--bucket", default=os.environ.get("MODEL_PAGES_BUCKET", "model-onboarding"))
@@ -378,7 +458,11 @@ def main():
     p.add_argument("--set-status", default=None,
                    help="only update the lifecycle status of this run's variant (e.g. prod, rolled_back)")
     p.add_argument("--note", default="")
+    p.add_argument("--only-if-status", default=None,
+                   help="with --set-status: only change a run currently in this status")
     a = p.parse_args()
+    if not a.set_status and not (a.runtime_digest and a.gpu_profile):
+        p.error("--runtime-digest and --gpu-profile are required to publish")
 
     model_id = f"{a.hf_repo}@{a.hf_revision}"
     best = load("/in/tune/best_config.json") or {}
@@ -397,7 +481,9 @@ def main():
     ctx["prefix"] = f"model-pages/{ctx['model_slug']}"
 
     if a.set_status:
-        index = set_status(ctx, a.set_status, a.note)
+        index = set_status(ctx, a.set_status, a.note, only_if=a.only_if_status)
+        if index is None:
+            return
         page = render_page(ctx, index)
         Path("/out").mkdir(exist_ok=True)
         Path("/out/model_page.md").write_text(page)
@@ -411,12 +497,22 @@ def main():
         adapt_trivy(ctx),
         adapt_tune(ctx),
         adapt_summary("eval-security", "/in/security/summary.json",
-                      {"name": "garak"}, ["asr"], ctx),
+                      {"name": "garak"}, ["asr"], ctx, evidence_dir="/in/security"),
         adapt_summary("eval-intelligence", "/in/intelligence/summary.json",
-                      {"name": "lm-eval-harness+judge"}, ["scores", "domain"], ctx),
+                      {"name": "lm-eval-harness+judge"}, ["scores", "domain"], ctx,
+                      evidence_dir="/in/intelligence"),
         adapt_summary("bench-perf", "/in/perf/summary.json",
-                      {"name": "guidellm"}, ["max_sustainable_req_per_s", "slo"], ctx),
+                      {"name": "guidellm"}, ["max_sustainable_req_per_s", "slo"], ctx,
+                      evidence_dir="/in/perf"),
     ) if e is not None]
+
+    # Every step's evidence is required for Gate 2: a step that crashed before writing
+    # its summary (e.g. bench-perf) must stop the pipeline, not silently vanish.
+    REQUIRED = ["scan-model", "scan-image", "tune", "eval-security", "eval-intelligence", "bench-perf"]
+    present = {e["step"] for e in envelopes}
+    envelopes += [envelope(s, ctx, {"name": "n/a"}, "missing", {},
+                           findings=["no result: the step failed before producing its summary"])
+                  for s in REQUIRED if s not in present]
 
     index = store(ctx, envelopes)
     if not a.skip_registry:
@@ -433,7 +529,7 @@ def main():
 
     # The page is published either way; a failed step stops the pipeline here,
     # before the HPRD notification and Gate 2.
-    failed = [s for s, v in verdicts.items() if v == "fail"]
+    failed = [s for s, v in verdicts.items() if v in ("fail", "missing")]
     if failed:
         print(f"Failing steps: {', '.join(failed)}", file=sys.stderr)
         sys.exit(1)

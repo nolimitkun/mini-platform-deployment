@@ -99,6 +99,23 @@ def test_deployments_use_durable_weights_and_digest():
             assert "sync-runtime.outputs.parameters.image" in params["runtime-image"]
 
 
+def test_resource_quantities_are_literal():
+    # "{{...}}" in a resources block fails Quantity parsing (argo lint / admission);
+    # parameterised GPU counts must go through podSpecPatch.
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if k == "resources":
+                    assert "{{" not in yaml.dump(v), v
+                walk(v)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v)
+    walk(WF["spec"]["templates"])
+    for name in ("tune-vllm", "eval-reference"):
+        assert "nvidia.com/gpu" in TEMPLATES[name]["podSpecPatch"], name
+
+
 def test_no_shared_hardcoded_endpoint():
     assert "http://model-hprd/" not in SRC and "http://model-hprd\"" not in SRC
 
@@ -127,3 +144,26 @@ def test_prepare_slug_is_dns1123(tmp_path, repo):
 def test_prepare_rejects_branch_names(tmp_path):
     with pytest.raises(SystemExit):
         _run_prepare(tmp_path, "org/model", "main")
+
+
+def test_optional_inputs_checked_with_isfile():
+    # Argo materialises a missing optional S3 input as an EMPTY DIRECTORY at the
+    # artifact path, so os.path.exists() is True and open() fails (IsADirectoryError).
+    optional = {a["path"] for t in TEMPLATES.values()
+                for a in (t.get("inputs") or {}).get("artifacts", []) if a.get("optional")}
+    for path in optional:
+        assert f'os.path.exists("{path}")' not in SRC, path
+        assert f"[ -e {path} ]" not in SRC, path
+
+
+def test_hprd_waits_for_reference_eval():
+    # HPRD holds a GPU outside the semaphore: starting it before eval-reference can deadlock
+    hprd = next(t for t in DAG if t["name"] == "deploy-hprd")
+    assert {"tune", "eval-reference"} <= deps(hprd)
+
+
+def test_offline_steps_get_their_mirrors():
+    # steps without egress=internet must not depend on public endpoints at run time
+    env = lambda t: {e["name"] for e in TEMPLATES[t]["container"].get("env", [])}
+    assert {"TRIVY_DB_REPOSITORY", "TRIVY_JAVA_DB_REPOSITORY"} <= env("scan-image")
+    assert "HF_ENDPOINT" in env("eval-intelligence") and "HF_ENDPOINT" in env("eval-reference")

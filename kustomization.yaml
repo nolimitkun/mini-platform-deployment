@@ -36,6 +36,11 @@ configMapGenerator:
       - l40sx1=2
 
   # --- internal mirrors (pods other than download/sync-runtime have no internet) ---
+  # Everything a step without internet (no egress=internet label) still fetches at run
+  # time must come from here: with NetworkPolicy enforced, a public URL simply fails.
   - name: internal-mirrors
     literals:
       - pypi=https://nexus.internal/repository/pypi-proxy/simple
+      - hf=https://hf-mirror.internal                          # lm-eval task datasets (HF_ENDPOINT)
+      - trivy-db=registry.internal/mirrors/trivy-db:2          # trivy vulnerability DB (OCI)
+      - trivy-java-db=registry.internal/mirrors/trivy-java-db:1

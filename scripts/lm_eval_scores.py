@@ -20,7 +20,9 @@ PRIMARY = {
     "gpqa_diamond_cot_zeroshot": "exact_match",
     "bbh_cot_zeroshot": "exact_match",
     "ifeval": "prompt_level_strict_acc",
-    "minerva_math500": "exact_match",
+    # math_verify (symbolic equivalence), not exact_match: chat answers don't follow
+    # the few-shot "Final Answer" format, so exact_match scores ~0 (lm-eval 0.4.13)
+    "minerva_math500": "math_verify",
     "french_bench_gen": "exact_match",
     "ruler": "score",
 }

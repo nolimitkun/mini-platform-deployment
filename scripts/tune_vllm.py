@@ -6,7 +6,7 @@ Each Optuna trial:
   1. start `vllm serve` with candidate params (weights from local PVC cache)
   2. wait for /health
   3. run `vllm bench serve` against it
-  4. score = output throughput, constrained by p99 TTFT / ITL SLO
+  4. score = output throughput at --max-concurrency, constrained by p99 TTFT / ITL SLO
   5. kill server, next trial
 
 Outputs:
@@ -107,6 +107,10 @@ def run_bench(args, result_file: Path) -> dict:
         "--port", str(PORT),
         "--num-prompts", str(args.num_prompts),
         "--request-rate", str(args.request_rate),
+        # Fixed concurrency = the expected production load. With an unbounded burst
+        # (rate inf, no cap) p99 TTFT is pure queueing: every config misses the SLO
+        # and throughput itself degrades under overload.
+        "--max-concurrency", str(args.max_concurrency),
         "--percentile-metrics", "ttft,itl,e2el",
         "--metric-percentiles", "50,99",
         "--save-result",
@@ -117,7 +121,10 @@ def run_bench(args, result_file: Path) -> dict:
         # jsonl, one {"prompt": ..., "output_tokens": ...} per line, generated from the
         # same traffic profile as the GuideLLM trace. Check the custom dataset flags
         # of your pinned vLLM version (`vllm bench serve --help`).
-        cmd += ["--dataset-name", "custom", "--dataset-path", args.dataset_path]
+        # --custom-output-len -1: use each row's output_tokens (default 256 overrides
+        # them, which would tune for a different output profile than GuideLLM replays).
+        cmd += ["--dataset-name", "custom", "--dataset-path", args.dataset_path,
+                "--custom-output-len", "-1"]
     else:
         cmd += ["--dataset-name", "random",
                 "--random-input-len", str(args.input_len),
@@ -170,6 +177,8 @@ def main():
     p.add_argument("--output-len", type=int, default=256)
     p.add_argument("--num-prompts", type=int, default=500)
     p.add_argument("--request-rate", default="inf")
+    p.add_argument("--max-concurrency", type=int, default=64,
+                   help="in-flight requests during the bench (expected production concurrency)")
     p.add_argument("--slo-ttft-ms", type=float, default=1000)
     p.add_argument("--slo-itl-ms", type=float, default=50)
     p.add_argument("--n-trials", type=int, default=20)
@@ -198,6 +207,16 @@ def main():
     ]
     (out_dir / "trials.json").write_text(json.dumps(trials, indent=2))
 
+    # A trial scores 0 both when the config misses the SLO and when the bench
+    # itself is broken (missing deps, wrong flags). Only the first is a tuning
+    # result: if no trial produced a measurement, report a tool failure.
+    measured = [t for t in trials if t.get("status") in ("ok", "slo_violated")]
+    if not measured:
+        statuses = sorted({str(t.get("status")) for t in trials})
+        print(f"No trial produced a benchmark result (tool or runtime problem): {statuses}",
+              file=sys.stderr)
+        sys.exit(3)
+
     if not study.best_trial or study.best_value <= 0:
         print("No config met the SLO", file=sys.stderr)
         sys.exit(2)  # fails the Argo step -> human looks at trials.json
@@ -207,6 +226,7 @@ def main():
         "tensor-parallel-size": args.tp,
         "max-model-len": args.max_model_len,
         "traffic_profile": args.profile_name,
+        "max_concurrency": args.max_concurrency,
         "slo": {"ttft_p99_ms": args.slo_ttft_ms, "itl_p99_ms": args.slo_itl_ms},
         **study.best_trial.user_attrs["params"],
         "metrics": study.best_trial.user_attrs["metrics"],
