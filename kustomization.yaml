@@ -1,0 +1,41 @@
+# kubectl apply -k . -n <workflows-namespace>
+#
+# Deploys the WorkflowTemplate, the NetworkPolicies and every ConfigMap the
+# workflow references. Scripts are packaged from scripts/ so the cluster always
+# runs the reviewed version from Git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - argo/model-onboarding-workflow.yaml
+  - k8s/networkpolicy.yaml
+
+generatorOptions:
+  # The workflow references these ConfigMaps by fixed name.
+  disableNameSuffixHash: true
+  labels:
+    app.kubernetes.io/part-of: model-onboarding
+
+configMapGenerator:
+  # --- pipeline scripts ---
+  - name: model-scan-script
+    files: [scripts/scan_model.py]
+  - name: tune-vllm-script
+    files: [scripts/tune_vllm.py]
+  - name: eval-scripts
+    files: [scripts/lm_eval_scores.py]
+  - name: publish-model-page-script
+    files: [scripts/publish_model_page.py]
+
+  # --- GPU semaphore: max concurrent GPU pods (tune, eval-reference) per profile,
+  #     across all onboardings. Keys must match the gpu-profile parameter. ---
+  - name: gpu-pool-limits
+    literals:
+      - h100x1=2
+      - h100x2=1
+      - l40sx1=2
+
+  # --- internal mirrors (pods other than download/sync-runtime have no internet) ---
+  - name: internal-mirrors
+    literals:
+      - pypi=https://nexus.internal/repository/pypi-proxy/simple

@@ -1,0 +1,9 @@
+# Runtime dependencies of the pipeline scripts (installed in the tool images).
+# tune_vllm.py runs inside the pinned vLLM runtime image and installs optuna
+# at runtime from the internal mirror, so it is not listed here.
+boto3>=1.34          # publish_model_page.py
+modelscan>=0.8       # scan_model.py (CLI)
+
+# Local tests
+pytest>=8
+pyyaml>=6
