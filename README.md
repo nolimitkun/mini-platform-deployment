@@ -27,7 +27,7 @@
 
 ```mermaid
 flowchart TD
-    P[prepare<br/>model-id / slug / endpoints] --> D[download-model<br/>+ HF checksum 校验]
+    P[prepare<br/>model-id / slug / endpoints / weights-uri] --> D[download-model<br/>已发布则从内部存储复制<br/>+ HF checksum 校验]
     P --> R[sync-runtime<br/>vLLM 镜像, 固定 digest]
     D --> S[scan-model<br/>静态扫描]
     S --> W[publish-weights<br/>持久存储]
@@ -36,12 +36,13 @@ flowchart TD
     I --> C
     C --> N1[notify]
     N1 --> G1{{Gate 1<br/>安全审批}}
-    G1 --> T[tune<br/>Optuna 调优循环]
-    G1 --> REF[eval-reference<br/>默认配置参考评测]
-    T --> H[deploy-hprd]
+    G1 --> TC[tune-cache<br/>算缓存 key]
+    TC -->|未命中| T[tune<br/>参考评测 + Optuna 调优<br/>同一个 GPU pod]
+    TC -->|命中: 跳过 GPU| TR
+    T --> TR[tune-result<br/>读缓存条目]
+    TR --> H[deploy-hprd]
     H --> ES[eval-security<br/>garak]
     H --> EI[eval-intelligence<br/>lm-eval + 领域评测]
-    REF --> EI
     ES --> B[bench-perf<br/>GuideLLM, 独占实例]
     EI --> B
     B --> MP[publish-model-page]
@@ -86,7 +87,11 @@ flowchart TD
 | **告警**（交 Gate 1 判断） | 白名单之外的文件、license 不在允许列表、权重总大小与 index 不符 |
 
 - pickle 和自定义代码可以通过 `allow-pickle` / `allow-remote-code` 参数显式放行，放行记录会保留在运行参数和扫描结果中。
-- 扫描通过后，权重会上传到 `s3://<weights-bucket>/models/<slug>/<revision>/`，所有部署都从这里取。
+- 扫描通过后，权重会上传到 `s3://<weights-bucket>/models/<slug>/<revision>/`（`weights-uri`，由 `prepare` 统一计算），所有部署都从这里取。这个位置只写一次：
+  - `SHA256SUMS` 最后上传，它存在才表示副本完整；
+  - 重跑同一 revision 时，`download-model` 从这里复制而不是再从 Hugging Face 下载，之后的校验完全相同（重新计算 checksum，与已发布清单、HF 公布的 sha256 分别比对）；
+  - `publish-weights` 发现清单相同就不再上传，不同则失败。
+- 计算和校验 checksum 都按 CPU 核数并行：单个 sha256 流读不满 1 GB/s，TB 级 checkpoint 有几百个分片。
 
 ### 2. Runtime 同步
 
@@ -107,6 +112,13 @@ flowchart TD
 ### 4. 调优循环
 
 - 在一个 GPU pod 内完成：启动 `vllm serve` → bench → 打分 → kill → 换参数，由 Optuna（TPE）驱动。
+- **启动次数是主要成本**：每次启动都要加载全部权重、torch.compile、捕获 CUDA graph，TB 级 MoE 一次就是几十分钟。所以：
+  - **参考评测合并进来**：第一次启动用 vLLM 默认配置，sidecar 中的 lm-eval 对它跑参考评测（与 `eval-intelligence` 同镜像、同任务、同计分脚本），之后再对它 bench，默认配置也是候选。总启动次数 = 1 + `tune-n-trials`。
+  - **结果缓存**：`tune-cache` 对所有影响结果的输入（model-id、runtime digest、GPU 规格、TP、画像 prompts 的 sha256、SLO、并发、trial 数、seed、两个脚本、lm-eval 任务与镜像）算 sha256，结果存在 `s3://<artifacts-bucket>/tune-cache/<slug>/<key>/`，旁边的 `inputs.txt` 就是 key 的原文。命中时整个 GPU 步骤跳过；`tune-cache=refresh` 强制重跑。失败的 tune 不会留下 `best_config.json`，不算命中。
+  - **seed**：`tune-seed-config` 让 Optuna 先试已知好的配置，可以直接填上一版 prod 的 `best_config.json`（非搜索空间的键会被忽略）。有好的 seed 时，几个 trial 就够了；`tune-n-trials=0` 表示只用默认配置。
+  - **编译缓存**：`VLLM_CACHE_ROOT` 放在 PVC 上，同一 pod 内的后续启动复用编译结果。
+  - 每次启动的耗时记在 trials 的 `startup_s` 里，模型页可见。
+- **启动超时是参数**（`vllm-startup-timeout`，秒）：调优和部署的 startup probe 都用它。写死的超时会在大模型加载到一半时杀掉 pod，然后无限重启。
 - **目标函数**：在**固定并发**（`tune-max-concurrency`，即该画像预期的生产并发）下，p99 TTFT / ITL 满足 SLO 的前提下最大化吞吐；起不来或 OOM 的组合记 0 分，循环继续。
   - 不能用无限速率突发来测：那样 p99 TTFT 几乎全是排队时间，所有配置都过不了 SLO，吞吐本身也会因过载下降。
   - 一个 trial 都没测出数据时（例如 bench 依赖缺失），按工具故障退出（exit 3），不会误报成"没有配置满足 SLO"。
@@ -138,7 +150,7 @@ flowchart TD
 | L2 平台 | 法语、长上下文（RULER） | 同上 |
 | L3 领域 | 内部评测集，内部 judge 打 0–10 分 | 比基线下降超过 1 分 → **失败** |
 
-- **部署问题检测**：`eval-reference` 用 vLLM 默认配置、同样的任务和计分代码跑一遍。HPRD 上调优后的分数与参考分数之差超过 `max(2 分, 2 × 差值的标准误)` 时，判 `deployment_suspect`，这样隔离出的是 serving 配置带来的影响。
+- **部署问题检测**：调优 pod 的参考评测用 vLLM 默认配置、同样的任务和计分代码跑一遍。HPRD 上调优后的分数与参考分数之差超过 `max(2 分, 2 × 差值的标准误)` 时，判 `deployment_suspect`，这样隔离出的是 serving 配置带来的影响。
   - 加入标准误的原因：vLLM 在 temperature 0 下也不保证不同 batch 的输出完全一致。以 541 题、正确率约 40% 的评测为例，两次运行之差的标准误约为 3 分，固定 2 分的容差会被噪声误触发。
 - 模型卡分数只用于告警：它的测试口径（few-shot、loglikelihood）与这里的 chat + 生成式不一致，不能用来做 Gate。
 - 基线只在 lm-eval 版本、任务列表、领域评测集版本都一致时才使用。
@@ -167,7 +179,7 @@ flowchart TD
   - 注意：策略要靠 CNI 执行（Calico、Cilium 等）。minikube 默认的 bridge CNI **不会执行**这些策略，本地实测没有标签的 pod 照样能访问外网。
 - **数据不出内网**：judge 模型、评测和压测全部在内部完成。
 - **供应链**：所有工具镜像都应从内部仓库按 digest 引用（目前的 `:latest` 是占位符），并用 Kyverno 或 Gatekeeper 强制执行。
-- **并发**：同一模型同时只能有一个 onboarding（互斥锁）；GPU pod 的总并发按 GPU 规格限制（信号量，`gpu-pool-limits`）。HPRD 实例占用的 GPU 不在信号量管理范围内，所以 `deploy-hprd` 必须等 `eval-reference` 完成后才能开始，否则在 GPU 紧张时两者会互相等待，直到 7 天 deadline。
+- **并发**：同一模型同时只能有一个 onboarding（互斥锁）；GPU pod 的总并发按 GPU 规格限制（信号量，`gpu-pool-limits`）。HPRD 实例占用的 GPU 不在信号量管理范围内，所以 `deploy-hprd` 在唯一的 GPU pod（`tune`）结束或被跳过之后才开始。
 
 ---
 
@@ -221,11 +233,12 @@ s3://<bucket>/model-pages/<slug>/
 │   └── networkpolicy.yaml
 ├── scripts/
 │   ├── scan_model.py                # 静态扫描 + HF checksum 校验
-│   ├── tune_vllm.py                 # Optuna 调优循环
+│   ├── tune_vllm.py                 # 参考评测交接 + Optuna 调优循环
 │   ├── lm_eval_scores.py            # lm-eval 计分（参考评测与正式评测共用）
 │   └── publish_model_page.py        # 结果归一化、S3、registry、模型页、生命周期状态
 ├── tests/
-│   ├── test_workflow.py             # 模板结构校验（引用、Gate、digest、slug）
+│   ├── test_workflow.py             # 模板结构校验（引用、Gate、digest、slug、缓存 key 覆盖）
+│   ├── test_tune_vllm.py            # seed 过滤、最优选择、参考评测交接
 │   └── test_scan_model.py           # 扫描器：正常 / 恶意 / 篡改 / 放行 / license
 └── requirements.txt
 ```
@@ -260,7 +273,11 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `traffic-profile` | `rag` | 调优与压测共用 |
 | `slo-ttft-p99-ms` / `slo-itl-p99-ms` | `2000` / `50` | 调优、压测、smoke test 共用 |
 | `tune-max-concurrency` | `64` | 调优时的固定并发（画像对应的生产并发） |
-| `tune-n-trials` | `20` | Optuna trial 数，每个 trial 包含一次 vLLM 启动和一次 bench |
+| `tune-n-trials` | `20` | 参考评测之后的 Optuna trial 数，每个 trial 一次 vLLM 启动和一次 bench；`0` = 只用默认配置。大模型配合 seed 用几个就够 |
+| `tune-seed-config` | `{}` | Optuna 先试的配置（JSON 对象或数组），可直接用上一版 prod 的 best config |
+| `tune-cache` | `use` | `refresh` = 忽略已有缓存重跑 |
+| `vllm-startup-timeout` | `1800` | 单次 vLLM 启动的上限（秒），调优和部署的 startup probe 共用；TB 级模型要按小时设 |
+| `deploy-timeout` | `45m` | 一次 GitOps 部署到 Healthy 的上限（权重复制 + 一次启动） |
 | `domain-set-version` | `v1` | 领域评测集版本，发布后不可修改 |
 | `lm-eval-tasks` | 见模板 | 改动后旧基线不可比 |
 | `license-allowlist` | `apache-2.0,mit,llama3.x,gemma` | 不在列表中 → 告警 |
@@ -275,7 +292,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] 所有工具镜像镜像到内部仓库，替换成 `@sha256:` 引用；配置准入策略
 - [ ] 实现审批 sensor（Argo Events）：写入 `approval-<workflow>-<gate>` ConfigMap → resume `wait` 节点；校验四眼原则
 - [ ] RBAC：只有 sensor 的 service account 能 resume workflow
-- [ ] 实现 `gitops-promote`，支持参数：`--env --name --model-id --image --weights-uri --vllm-config --wait-healthy`、`--remove --if-exists`、`--rollback`。忽略 best config 中的 `model_id` / `traffic_profile` / `max_concurrency` / `slo` / `metrics`（元数据）
+- [ ] 实现 `gitops-promote`，支持参数：`--env --name --model-id --image --weights-uri --vllm-config --wait-healthy --timeout --startup-timeout`（用来设 startup probe）、`--remove --if-exists`、`--rollback`。忽略 best config 中的 `model_id` / `traffic_profile` / `max_concurrency` / `slo` / `metrics`（元数据）
 - [ ] `publish_model_page.py` 的 `publish_page` 只推送了分支，需要补上开 PR / MR 的调用
 
 **按环境调整**
@@ -310,13 +327,14 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 
 - **function calling 评测（BFCL）**：需要单独的 step，输出同样格式的 summary。
 - **应用层红队**：RAG 的间接注入、工具滥用等，用 Promptfoo 在应用上线流程里测，不在本 pipeline 范围。
-- **GPU 占用**：`tune` 和 `eval-reference` 都受 GPU 信号量约束，名额够时并行，否则串行；`deploy-hprd` 等这两步都完成后才开始。
+- **GPU 占用**：只有 `tune` 一个 GPU pod（受信号量约束）；缓存命中时不占 GPU。
+- **大模型的后续优化**（尚未实现）：prod 原地晋升 HPRD 实例（免一次冷启动）、部署从 S3 流式加载或节点本地预热（免整份权重复制到 emptyDir）、跨 run 共享编译缓存、多机部署（LeaderWorkerSet）及 PP/EP 搜索维度。
 - **AI-BOM**：CycloneDX ML-BOM 尚未生成。
 - **index.json 并发写**：靠同一模型的互斥锁保证；建议在 bucket 上开启 versioning 和 Object Lock。
 - **Gate 审批记录**：已作为 artifact 输出，但尚未渲染到模型页上。
 - **生命周期**：失败、被拒或超时的 run，如果已经发布过模型页，exit handler 会把它标记为 `withdrawn`（只覆盖 `hprd` 状态，不会改掉 `rolled_back`）。Registry 按 variant 记录状态，而同一个 variant 可能对应多次 run，所以 variant 的状态从它所有 run 的状态推算：只要有一次是 prod，就是 prod。成功的 run 会发一条通知。
 - **日志**：podGC 会删除执行成功的 pod，所以开启了 `archiveLogs`，把主容器日志存进 artifact 仓库。
-- **调优质量抽检**：最优配置开了 fp8 KV 时，目前靠 `eval-reference` 的对比发现问题，没有在调优阶段单独抽检。
+- **调优质量抽检**：最优配置开了 fp8 KV 时，目前靠 HPRD 与参考评测的对比发现问题，没有在调优阶段单独抽检。
 
 ---
 

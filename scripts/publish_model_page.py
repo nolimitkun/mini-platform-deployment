@@ -173,7 +173,8 @@ def adapt_tune(ctx):
                     + art("best_config", "/in/tune/best_config.json", ctx, "tune")) | {
         "config": {k: v for k, v in best.items() if k not in ("metrics",)},
         "trials": [{"n": t["number"], "value": t.get("value"),
-                    **(t.get("metrics") or {}), "status": t.get("status")} for t in trials],
+                    **(t.get("metrics") or {}), "status": t.get("status"),
+                    "startup_s": t.get("startup_s")} for t in trials],
     }
 
 

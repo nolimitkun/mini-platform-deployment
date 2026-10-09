@@ -112,8 +112,7 @@ def test_resource_quantities_are_literal():
             for v in node:
                 walk(v)
     walk(WF["spec"]["templates"])
-    for name in ("tune-vllm", "eval-reference"):
-        assert "nvidia.com/gpu" in TEMPLATES[name]["podSpecPatch"], name
+    assert "nvidia.com/gpu" in TEMPLATES["tune-vllm"]["podSpecPatch"]
 
 
 def test_no_shared_hardcoded_endpoint():
@@ -139,6 +138,9 @@ def test_prepare_slug_is_dns1123(tmp_path, repo):
     assert len(slug) <= 63
     assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", slug), slug
     assert out["model-id"].endswith("@0e9e39f249a16976918f6564b8830bc894c89659")
+    slug = re.sub(r"[^a-z0-9._-]", "--", repo.lower())
+    assert out["weights-uri"] == ("s3://{{workflow.parameters.weights-bucket}}/models/"
+                                  f"{slug}/0e9e39f249a16976918f6564b8830bc894c89659")
 
 
 def test_prepare_rejects_branch_names(tmp_path):
@@ -156,14 +158,85 @@ def test_optional_inputs_checked_with_isfile():
         assert f"[ -e {path} ]" not in SRC, path
 
 
-def test_hprd_waits_for_reference_eval():
-    # HPRD holds a GPU outside the semaphore: starting it before eval-reference can deadlock
+def test_one_gpu_pod_before_hprd():
+    # HPRD holds a GPU outside the semaphore: it starts only after the one GPU pod
+    # (tune, which also serves the reference eval) is done or skipped.
+    gpu = {n for n, t in TEMPLATES.items() if "nvidia.com/gpu" in yaml.dump(t)}
+    assert gpu == {"tune-vllm"}, gpu
     hprd = next(t for t in DAG if t["name"] == "deploy-hprd")
-    assert {"tune", "eval-reference"} <= deps(hprd)
+    assert deps(hprd) == {"tune-result"}
+
+
+def test_tune_results_only_come_from_the_cache_entry():
+    by_name = {t["name"]: t for t in DAG}
+    assert "tune-cache.outputs.parameters.hit" in by_name["tune"]["when"]
+    assert by_name["tune-result"]["depends"] == "tune"       # Succeeded or Skipped
+    # nobody reads the (possibly skipped) tune task directly
+    assert not re.search(r"tasks\.tune\.outputs", yaml.dump(DAG))
+    written = {a["s3"]["key"].rsplit("/", 1)[1] for a in TEMPLATES["tune-vllm"]["outputs"]["artifacts"]}
+    read = {a["s3"]["key"].rsplit("/", 1)[1] for a in TEMPLATES["tune-result"]["inputs"]["artifacts"]}
+    assert read <= written
+    for a in TEMPLATES["tune-vllm"]["outputs"]["artifacts"]:
+        assert a["s3"]["key"].startswith("{{inputs.parameters.cache-prefix}}/"), a
+    # a hit needs every file tune-result reads
+    hit_check = TEMPLATES["tune-cache"]["container"]["args"][0]
+    for f in read:
+        assert f'$URL/{f}' in hit_check, f
+
+
+def test_cache_key_covers_every_tune_input():
+    # any workflow parameter the GPU pod reads must be in the cache key preimage,
+    # except those that cannot change the result
+    tune = yaml.dump(TEMPLATES["tune-vllm"])
+    key = TEMPLATES["tune-cache"]["container"]["args"][0]
+    used = set(re.findall(r"workflow\.parameters\.([a-z0-9-]+)", tune))
+    no_effect = {"vllm-startup-timeout",
+                 "hf-repo"}            # path only; the model-id (repo@revision) is in the key
+    for prm in used - no_effect:
+        assert f"{{{{workflow.parameters.{prm}}}}}" in key or f"'{{{{workflow.parameters.{prm}}}}}'" in key, prm
+    assert "{{workflow.outputs.parameters.model-id}}" in key
+    assert "{{inputs.parameters.runtime-digest}}" in key
+    sidecar = TEMPLATES["tune-vllm"]["sidecars"][0]
+    assert f"lm-eval-image={sidecar['image']}" in key
+    assert "tune_vllm.py" in key and "lm_eval_scores.py" in key
+
+
+def test_reference_eval_matches_eval_intelligence():
+    # served-vs-reference is only meaningful with the same image, tasks and client
+    sidecar = TEMPLATES["tune-vllm"]["sidecars"][0]
+    intel = TEMPLATES["eval-intelligence"]["container"]
+    assert sidecar["image"] == intel["image"]
+    for frag in ("--model local-chat-completions", "--apply_chat_template",
+                 "--gen_kwargs temperature=0", "--seed 42",
+                 "{{workflow.parameters.lm-eval-tasks}}", "lm_eval_scores.py"):
+        assert frag in sidecar["args"][0], frag
+    assert "--reference-handoff /handoff" in TEMPLATES["tune-vllm"]["container"]["args"][0]
+
+
+def test_startup_timeouts_are_parameters():
+    # a hard-coded probe / wait kills a TB-class model in the middle of its load
+    assert "--startup-timeout {{workflow.parameters.vllm-startup-timeout}}" in \
+        TEMPLATES["tune-vllm"]["container"]["args"][0]
+    for name in ("gitops-deploy", "gitops-rollback"):
+        args = TEMPLATES[name]["container"]["args"][0]
+        assert "--startup-timeout {{workflow.parameters.vllm-startup-timeout}}" in args, name
+        assert "--timeout {{workflow.parameters.deploy-timeout}}" in args, name
+
+
+def test_weights_uri_defined_once():
+    for name in ("download-model", "publish-weights"):
+        args = TEMPLATES[name]["container"]["args"][0]
+        assert "{{workflow.outputs.parameters.weights-uri}}" in args, name
+        assert "models/$SLUG" not in args, name
+    # publish uploads the manifest last: download-model treats it as "copy complete"
+    pub = TEMPLATES["publish-weights"]["container"]["args"][0]
+    assert pub.index("--exclude SHA256SUMS") < pub.index('cp SHA256SUMS "$DEST/SHA256SUMS"')
 
 
 def test_offline_steps_get_their_mirrors():
     # steps without egress=internet must not depend on public endpoints at run time
     env = lambda t: {e["name"] for e in TEMPLATES[t]["container"].get("env", [])}
     assert {"TRIVY_DB_REPOSITORY", "TRIVY_JAVA_DB_REPOSITORY"} <= env("scan-image")
-    assert "HF_ENDPOINT" in env("eval-intelligence") and "HF_ENDPOINT" in env("eval-reference")
+    assert "HF_ENDPOINT" in env("eval-intelligence")
+    sidecar = TEMPLATES["tune-vllm"]["sidecars"][0]
+    assert "HF_ENDPOINT" in {e["name"] for e in sidecar["env"]}

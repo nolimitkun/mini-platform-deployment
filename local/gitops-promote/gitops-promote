@@ -8,9 +8,12 @@ contract is met by applying a Deployment + Service directly with kubectl.
 
 Contract (from argo/model-onboarding-workflow.yaml):
   deploy    --env E --name SLUG --model-id ID --image IMG@sha256 --weights-uri s3://...
-            --vllm-config JSON --wait-healthy --timeout 30m
+            --vllm-config JSON --wait-healthy --timeout 45m --startup-timeout SECONDS
   remove    --env E --name SLUG --model-id ID --remove --if-exists [--wait-healthy --timeout]
-  rollback  --env E --name SLUG --rollback [--wait-healthy --timeout]
+  rollback  --env E --name SLUG --rollback [--wait-healthy --timeout] [--startup-timeout]
+
+--startup-timeout sizes the vLLM startup probe (one weights load + compile): a
+fixed probe kills a large model mid-load and the pod restarts forever.
 
 Result: Service SLUG in namespace model-E, port 80, serving the OpenAI API with
 served-model-name = model-id, API key from Secret E-model-key.
@@ -89,7 +92,8 @@ def manifest(a, ns: str) -> str:
                         "readinessProbe": {"httpGet": {"path": "/health", "port": 8000},
                                            "periodSeconds": 5, "failureThreshold": 3},
                         "startupProbe": {"httpGet": {"path": "/health", "port": 8000},
-                                         "periodSeconds": 10, "failureThreshold": 90},
+                                         "periodSeconds": 10,
+                                         "failureThreshold": max(1, -(-a.startup_timeout // 10))},
                         "resources": {"limits": {"nvidia.com/gpu": str(cfg.get("tensor-parallel-size", 1))}},
                         "volumeMounts": [{"name": "models", "mountPath": "/models"},
                                          {"name": "shm", "mountPath": "/dev/shm"}],
@@ -130,6 +134,7 @@ def main():
     p.add_argument("--rollback", action="store_true")
     p.add_argument("--wait-healthy", action="store_true")
     p.add_argument("--timeout", default="30m")
+    p.add_argument("--startup-timeout", type=int, default=900, help="seconds")
     a = p.parse_args()
     ns = f"model-{a.env}"
 

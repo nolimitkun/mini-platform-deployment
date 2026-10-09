@@ -22,6 +22,8 @@
 | 6 | **2vpf5** | 1.5B | **Succeeded** | — |
 | 7 | fc7rc | 1.5B | Failed | 换成真 LLM judge 后：judge 输出解析失败；基线比较没核对 judge 版本；领域评测的阈值低于噪声（见 §4） |
 | 8 | **q82lm** | 1.5B | **Succeeded** | 第 4 节修复的全流程验证：用审批 SA 审批、按 probe 平均的 ASR、LLM judge、成功通知 |
+| A | **67z72** | 1.5B | **Succeeded** | 减少冷启动（§5）：权重从内部存储复制、不重复上传；调优缓存未命中，参考评测在 tune pod 内完成 |
+| B | **j7rtk** | 1.5B | **Succeeded** | 参数与 Run A 完全相同：调优缓存命中，GPU 步骤跳过 |
 
 Run 6 的关键结果：
 
@@ -111,7 +113,29 @@ Run 6 的关键结果：
 - NetworkPolicy 要真正生效，需要换 CNI。
 - 本地仍然用 `:latest` 镜像，没有准入策略；publish 只推分支，不开 PR；7B judge 只适合本地使用，不能作为正式结论的依据。
 
-## 5. 落地清单对照
+## 5. 第三轮：减少冷启动（Run A / B，2026-10-09）
+
+目标是大模型（TB 级 MoE，一次冷启动几十分钟）：减少 vLLM 启动次数，重跑时不重复搬权重。改动见 README「调优循环」和「下载与静态扫描」。
+
+| 验证点 | Run A（67z72） | Run B（j7rtk） |
+|---|---|---|
+| 权重来源 | 内部存储（`already published: copying s3://model-store/...`），HF sha256 比对 0 mismatch，6 s | 同左，7 s |
+| publish-weights | manifest 与 run 8 相同，不上传 | 同左 |
+| tune-cache | key `67449b735c95a93c`，未命中 | **同一 key，命中** |
+| tune | 1 个 GPU pod，5 次启动（参考 + 4 trial），529 s | **Skipped**（`true == false`），tune-cache→tune-result 共 23 s |
+| 参考评测 | sidecar 交接正常：ifeval 40.67，math500 22.0（Run 6 HPRD 上调优后的分数为 41.8 / 22.2，差值在噪声内） | 读缓存 |
+| 编译缓存 | 第一次启动 125 s（冷编译），之后每次 35–40 s | — |
+| 最优配置 | trial 2（5186 tok/s）胜过默认配置（5101 tok/s），与 Run 6 的结果一致 | 读缓存 |
+| deploy-hprd | `--startup-timeout` 生效，142 s | 142 s |
+| 结果 | 全流程 Succeeded | 全流程 Succeeded |
+
+另外：
+- 本地用伪造的 S3 / HF 跑了 5 个场景（首次、重跑、存储被篡改、上传中断、scan 后 PVC 被改），全部按预期通过或失败。
+- 发现 tune-cache 的一个问题：输入文件缺失时，heredoc 里的 `$(...)` 会静默得到空串，缓存 key 仍然能算出来。已改为先算 hash 再写 heredoc，缺文件时步骤失败。
+- 单卡限制：HPRD 和调优都要用 prod 占着的 GPU，两次运行前都手动把 prod 缩到 0（经用户同意），deploy-prod 之后恢复。
+- 1.5B 模型上省下的绝对时间很少（约 8 分钟）。省时比例要在大模型上才有意义：一次启动几十分钟时，缓存命中省掉 (1 + n-trials) 次启动；未命中时也比原来少一次启动，还少一个 GPU pod。
+
+## 6. 落地清单对照
 
 | 清单项 | 本次状态 |
 |---|---|
@@ -126,7 +150,7 @@ Run 6 的关键结果：
 | `get_supported_archs()` | ✔ vLLM 0.31.0 可用 |
 | 流量画像、领域评测集、judge | ◐ ShareGPT 和 20 道合成题；judge 改为本地 CPU 上的 7B 模型（之前是 stub） |
 
-## 6. 复现
+## 7. 复现
 
 ```bash
 local/scripts/platform-gpu.sh free        # 暂停 Argo CD 自动同步，把平台的 vLLM 缩到 0

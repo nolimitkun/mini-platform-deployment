@@ -27,7 +27,7 @@ configMapGenerator:
   - name: publish-model-page-script
     files: [scripts/publish_model_page.py]
 
-  # --- GPU semaphore: max concurrent GPU pods (tune, eval-reference) per profile,
+  # --- GPU semaphore: max concurrent GPU pods (tune, which also runs the reference eval) per profile,
   #     across all onboardings. Keys must match the gpu-profile parameter. ---
   - name: gpu-pool-limits
     literals:

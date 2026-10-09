@@ -29,10 +29,12 @@ the summary (who allowed it is in the workflow parameters / gate approval).
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PICKLE_EXT = {".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle"}
@@ -116,15 +118,16 @@ def scan(a):
     rel = {p: str(p.relative_to(model_dir)) for p in files}
 
     # 1. integrity: files are exactly what was downloaded and verified against HF
+    #    (hashed in parallel: hashlib releases the GIL, one stream per core)
     sums = read_sums(model_dir)
+    listed = [p for p in files if rel[p] != "SHA256SUMS" and rel[p] in sums]
     for p in files:
-        r = rel[p]
-        if r == "SHA256SUMS":
-            continue
-        if r not in sums:
-            block.append(f"integrity: {r} not in SHA256SUMS (added after download?)")
-        elif sha256(p) != sums[r]:
-            block.append(f"integrity: checksum mismatch on {r}")
+        if rel[p] != "SHA256SUMS" and rel[p] not in sums:
+            block.append(f"integrity: {rel[p]} not in SHA256SUMS (added after download?)")
+    with ThreadPoolExecutor(max_workers=os.cpu_count() or 4) as pool:
+        for p, digest in zip(listed, pool.map(sha256, listed)):
+            if digest != sums[rel[p]]:
+                block.append(f"integrity: checksum mismatch on {rel[p]}")
 
     # 2. weight format
     pickles = [rel[p] for p in files if p.suffix in PICKLE_EXT]

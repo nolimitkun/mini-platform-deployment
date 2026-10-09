@@ -64,11 +64,31 @@ spec:
       #   s3 traffic-profiles/<profile>/prompts.jsonl  -> vllm bench (tune), same source
       - name: traffic-profile        # chat | rag | batch
         value: "rag"
-      - name: tune-n-trials          # Optuna trials (each = one vLLM start + one bench)
+      # Optuna trials after the reference pass (each = one vLLM start + one bench;
+      # 0 = reference pass only, keep the vLLM defaults). One start of a TB-class
+      # model takes tens of minutes: use a seed and a few trials there, not 20.
+      - name: tune-n-trials
         value: "20"
       # in-flight requests while tuning = expected production concurrency for the profile
       - name: tune-max-concurrency
         value: "64"
+      # Configs Optuna tries first: a JSON object or list of objects with search-space
+      # keys (a previous prod best_config.json works as is; other keys are ignored).
+      - name: tune-seed-config
+        value: "{}"
+      # Tuning + reference eval are cached in S3 under a hash of everything they depend
+      # on (weights, runtime digest, GPU profile, traffic profile, SLO, budget, seed,
+      # scripts, lm-eval tasks/image): a re-run of the same inputs skips the GPU step.
+      # "refresh" ignores an existing entry and re-runs.
+      - name: tune-cache
+        value: "use"
+      # Max time for ONE vLLM start (weights load + torch.compile + CUDA graphs), used
+      # by tuning and by the deployments' startup probes. TB-class MoE: hours, not 30m.
+      - name: vllm-startup-timeout
+        value: "1800"
+      # Max time for a GitOps rollout to become Healthy (weights copy + one start).
+      - name: deploy-timeout
+        value: "45m"
       - name: slo-ttft-p99-ms
         value: "2000"
       - name: slo-itl-p99-ms
@@ -145,36 +165,46 @@ spec:
             template: human-gate
             depends: "notify-gate-security"
             arguments: {parameters: [{name: gate, value: "security"}]}
-          # --- tuning loop (single GPU pod, internal Optuna loop) ---
+          # --- tuning + reference eval: ONE GPU pod, cached ---
+          # Every vLLM start is a full weights load + compile; for a TB-class model
+          # that dominates the run. So: no GPU at all on a cache hit, and on a miss the
+          # reference eval (vLLM DEFAULT settings, same lm-eval tasks and client path;
+          # eval-intelligence compares served-vs-reference to isolate the effect of the
+          # tuned serving config) shares the tuning pod's first server instead of a
+          # pod and a start of its own.
+          - name: tune-cache
+            template: tune-cache
+            depends: "gate-security"
+            arguments:
+              parameters:
+                - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
           - name: tune
             template: tune-vllm
-            depends: "gate-security"
+            depends: "tune-cache"
+            when: "{{tasks.tune-cache.outputs.parameters.hit}} == false"
             arguments:
               parameters:
                 - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
-          # --- reference eval (parallel to tuning) ---
-          # Same lm-eval tasks and client path, but vLLM with DEFAULT settings.
-          # eval-intelligence compares served-vs-reference to isolate the effect of
-          # the tuned serving config (fp8 KV, batching...) from the model itself.
-          - name: eval-reference
-            template: eval-reference
-            depends: "gate-security"
+                - {name: cache-prefix,  value: "{{tasks.tune-cache.outputs.parameters.prefix}}"}
+          # Single source of the results whether tune ran or was skipped (a bare
+          # "tune" dependency = Succeeded or Skipped): the cache entry.
+          - name: tune-result
+            template: tune-result
+            depends: "tune"
             arguments:
               parameters:
-                - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
+                - {name: cache-prefix, value: "{{tasks.tune-cache.outputs.parameters.prefix}}"}
+                - {name: hit,          value: "{{tasks.tune-cache.outputs.parameters.hit}}"}
           # --- HPRD via GitOps ---
-          # Also waits for eval-reference: the HPRD instance holds a GPU OUTSIDE the
-          # gpu-pool-limits semaphore. If it starts while eval-reference waits for (or
-          # holds) the semaphore on a full pool, eval-reference stays Pending,
-          # eval-intelligence waits on it and HPRD never goes away: a deadlock that only
-          # ends at the 7-day deadline. Costs time only when tuning beats the reference eval.
+          # Starts only once the GPU pod is done: the HPRD instance holds a GPU OUTSIDE
+          # the gpu-pool-limits semaphore.
           - name: deploy-hprd
             template: gitops-deploy
-            depends: "tune && eval-reference"
+            depends: "tune-result"
             arguments:
               parameters:
                 - {name: env, value: hprd}
-                - {name: config, value: "{{tasks.tune.outputs.parameters.best-config}}"}
+                - {name: config, value: "{{tasks.tune-result.outputs.parameters.best-config}}"}
                 - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
                 - {name: weights-uri, value: "{{tasks.publish-weights.outputs.parameters.weights-uri}}"}
           # --- quality evals in parallel ---
@@ -183,10 +213,10 @@ spec:
             depends: "deploy-hprd"
           - name: eval-intelligence
             template: eval-intelligence
-            depends: "deploy-hprd && eval-reference"
+            depends: "deploy-hprd"
             arguments:
               artifacts:
-                - {name: reference, from: "{{tasks.eval-reference.outputs.artifacts.reference}}"}
+                - {name: reference, from: "{{tasks.tune-result.outputs.artifacts.reference}}"}
           # --- perf bench runs ALONE, after the evals ---
           # garak (thousands of prompts) and lm-eval would otherwise load the same
           # HPRD instance and corrupt the latency / max QPS measurements.
@@ -208,12 +238,12 @@ spec:
               artifacts:
                 - {name: scan,         from: "{{tasks.scan-model.outputs.artifacts.scan}}"}
                 - {name: trivy,        from: "{{tasks.scan-image.outputs.artifacts.trivy}}"}
-                - {name: trials,       from: "{{tasks.tune.outputs.artifacts.trials}}"}
+                - {name: trials,       from: "{{tasks.tune-result.outputs.artifacts.trials}}"}
                 - {name: security,     from: "{{tasks.eval-security.outputs.artifacts.garak}}"}
                 - {name: intelligence, from: "{{tasks.eval-intelligence.outputs.artifacts.lm-eval}}"}
                 - {name: perf,         from: "{{tasks.bench-perf.outputs.artifacts.bench}}"}
               parameters:
-                - {name: best-config,    value: "{{tasks.tune.outputs.parameters.best-config}}"}
+                - {name: best-config,    value: "{{tasks.tune-result.outputs.parameters.best-config}}"}
                 - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
           - name: notify-hprd
             template: notify
@@ -228,7 +258,7 @@ spec:
             arguments:
               parameters:
                 - {name: env, value: prod}
-                - {name: config, value: "{{tasks.tune.outputs.parameters.best-config}}"}
+                - {name: config, value: "{{tasks.tune-result.outputs.parameters.best-config}}"}
                 - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
                 - {name: weights-uri, value: "{{tasks.publish-weights.outputs.parameters.weights-uri}}"}
           # --- post-deployment verification on the real prod endpoint ---
@@ -245,7 +275,7 @@ spec:
               parameters:
                 - {name: status, value: prod}
                 - {name: note, value: "deployed and smoke-tested by {{workflow.name}}"}
-                - {name: best-config, value: "{{tasks.tune.outputs.parameters.best-config}}"}
+                - {name: best-config, value: "{{tasks.tune-result.outputs.parameters.best-config}}"}
                 - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
           # smoke test KO -> GitOps rollback to the previous prod release, status
           # "rolled_back", and the workflow fails (exit handler notifies)
@@ -261,7 +291,7 @@ spec:
               parameters:
                 - {name: status, value: rolled_back}
                 - {name: note, value: "prod smoke test failed in {{workflow.name}}, rolled back"}
-                - {name: best-config, value: "{{tasks.tune.outputs.parameters.best-config}}"}
+                - {name: best-config, value: "{{tasks.tune-result.outputs.parameters.best-config}}"}
                 - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
                 - {name: fail-after, value: "true"}
           # --- the model now in prod becomes the reference for the next candidates ---
@@ -337,13 +367,15 @@ spec:
           - >
             gitops-promote --env {{inputs.parameters.env}}
             --name {{workflow.outputs.parameters.model-slug}}
-            --rollback --wait-healthy --timeout 15m
+            --rollback --wait-healthy --timeout {{workflow.parameters.deploy-timeout}}
+            --startup-timeout {{workflow.parameters.vllm-startup-timeout}}
 
     # Computes the identifiers every later step uses, once:
     #   model-id   = <repo>@<revision>                (served model name, page key)
     #   model-slug = DNS-1123 name, <= 63 chars        (k8s resources, GitOps paths)
     #   hprd-url / prod-url = per-model service URLs  (no shared "model-hprd" endpoint:
     #                         two onboardings never hit each other's candidate)
+    #   weights-uri = s3://<bucket>/models/<repo-slug>/<revision>  (write-once copy)
     # Adapt the URL pattern to the Service naming used by your GitOps charts.
     - name: prepare
       script:
@@ -362,6 +394,8 @@ spec:
               "model-slug": slug,
               "hprd-url": f"http://{slug}.model-hprd.svc.cluster.local",
               "prod-url": f"http://{slug}.model-prod.svc.cluster.local",
+              "weights-uri": "s3://{{workflow.parameters.weights-bucket}}/models/"
+                             + re.sub(r"[^a-z0-9._-]", "--", repo.lower()) + f"/{rev}",
           }
           for k, v in out.items():
               open(f"/tmp/{k}", "w").write(v)
@@ -372,27 +406,53 @@ spec:
           - {name: model-slug, valueFrom: {path: /tmp/model-slug}, globalName: model-slug}
           - {name: hprd-url,   valueFrom: {path: /tmp/hprd-url},   globalName: hprd-url}
           - {name: prod-url,   valueFrom: {path: /tmp/prod-url},   globalName: prod-url}
+          - {name: weights-uri, valueFrom: {path: /tmp/weights-uri}, globalName: weights-uri}
 
     # ======================= steps =======================
+    # Source: the internal store when this exact revision was published by an earlier
+    # run (re-runs never pull TBs from the internet again), Hugging Face otherwise.
+    # The checks below are the same either way: fresh checksums, compared with the
+    # published manifest (if any) and with the sha256 Hugging Face publishes.
     - name: download-model
       metadata:
         labels: {egress: internet}      # allowed out by networkpolicy.yaml
       retryStrategy: {limit: 3, retryPolicy: Always, backoff: {duration: 60s, factor: 2}}
       container:
-        image: registry.internal/tools/hf-cli:latest
+        image: registry.internal/tools/hf-cli:latest     # hf + aws CLIs
         command: [sh, -c]
+        env:
+          - name: HF_TOKEN
+            valueFrom: {secretKeyRef: {name: hf-token, key: token}}
+          - name: S3_ENDPOINT
+            value: http://minio.internal:9000
+          - {name: AWS_ACCESS_KEY_ID,     valueFrom: {secretKeyRef: {name: s3-creds, key: access-key}}}
+          - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: s3-creds, key: secret-key}}}
         args:
           - |
             set -e
             DIR="/models/{{workflow.parameters.hf-repo}}"
-            # `hf` (huggingface_hub >= 0.34); `huggingface-cli` was removed in 1.0
-            hf download "{{workflow.parameters.hf-repo}}" \
-              --revision "{{workflow.parameters.hf-revision}}" \
-              --local-dir "$DIR"
+            SRC="{{workflow.outputs.parameters.weights-uri}}"
+            # the manifest is uploaded last: its presence marks a complete copy
+            if aws --endpoint-url "$S3_ENDPOINT" s3 ls "$SRC/SHA256SUMS" >/dev/null 2>&1; then
+              echo "already published: copying $SRC from the internal store"
+              aws --endpoint-url "$S3_ENDPOINT" s3 sync "$SRC" "$DIR" --only-show-errors
+              mv "$DIR/SHA256SUMS" /tmp/SHA256SUMS.published
+            else
+              # `hf` (huggingface_hub >= 0.34); `huggingface-cli` was removed in 1.0
+              hf download "{{workflow.parameters.hf-repo}}" \
+                --revision "{{workflow.parameters.hf-revision}}" \
+                --local-dir "$DIR"
+            fi
             rm -rf "$DIR/.cache"
             # Recursive checksum manifest (relative paths), reused by scan and publish-weights.
-            cd "$DIR" && find . -type f ! -name SHA256SUMS -print0 | sort -z \
-              | xargs -0 sha256sum > SHA256SUMS
+            # Hashed in parallel: one sha256 stream reads well under 1 GB/s, a TB-class
+            # checkpoint has hundreds of shards.
+            cd "$DIR" && find . -type f ! -name SHA256SUMS -print0 \
+              | xargs -0 -r -P "$(nproc)" -n 4 sha256sum | LC_ALL=C sort -k2 > SHA256SUMS
+            if [ -f /tmp/SHA256SUMS.published ]; then
+              [ "$(LC_ALL=C sort -k2 /tmp/SHA256SUMS.published | sha256sum)" = "$(sha256sum < SHA256SUMS)" ] \
+                || { echo "published copy does not match its manifest" >&2; exit 1; }
+            fi
             # Compare with the sha256 Hugging Face publishes for this exact revision,
             # and keep the repo metadata (license...) OUTSIDE the model dir for the scan.
             python3 /scripts/scan_model.py verify-hf \
@@ -401,9 +461,6 @@ spec:
               --model-dir "$DIR" \
               --meta-out "/models/_meta/{{workflow.outputs.parameters.model-slug}}.json" \
               --token "$HF_TOKEN"
-        env:
-          - name: HF_TOKEN
-            valueFrom: {secretKeyRef: {name: hf-token, key: token}}
         volumeMounts:
           - {name: model-cache, mountPath: /models}
           - {name: scan-scripts, mountPath: /scripts}
@@ -441,9 +498,11 @@ spec:
         artifacts: [{name: scan, path: /out}]
 
     # Uploads the scanned weights to a content-addressed, write-once location:
-    #   s3://<bucket>/models/<repo-slug>/<revision>/
+    #   s3://<bucket>/models/<repo-slug>/<revision>/   (weights-uri, from prepare)
     # Re-verifies the checksum manifest first, so what is uploaded is exactly
     # what was scanned. Enable S3 Object Lock / versioning on the bucket.
+    # Already there (re-run): nothing is uploaded if the manifests are identical,
+    # the step fails if they differ (write-once).
     - name: publish-weights
       retryStrategy: {limit: 3, retryPolicy: Always, backoff: {duration: 30s, factor: 2}}
       container:
@@ -458,10 +517,23 @@ spec:
           - |
             set -e
             DIR="/models/{{workflow.parameters.hf-repo}}"
-            SLUG=$(echo "{{workflow.parameters.hf-repo}}" | tr '[:upper:]' '[:lower:]' | sed 's|[^a-z0-9._-]|--|g')
-            DEST="s3://{{workflow.parameters.weights-bucket}}/models/$SLUG/{{workflow.parameters.hf-revision}}"
-            cd "$DIR" && sha256sum -c --quiet SHA256SUMS
-            aws --endpoint-url "$S3_ENDPOINT" s3 sync "$DIR" "$DEST" --only-show-errors
+            DEST="{{workflow.outputs.parameters.weights-uri}}"
+            S3="aws --endpoint-url $S3_ENDPOINT s3"
+            cd "$DIR"
+            LC_ALL=C sort -k2 SHA256SUMS > /tmp/expected
+            if $S3 cp "$DEST/SHA256SUMS" /tmp/published --only-show-errors 2>/dev/null; then
+              [ "$(LC_ALL=C sort -k2 /tmp/published | sha256sum)" = "$(sha256sum < /tmp/expected)" ] \
+                || { echo "$DEST exists with a different manifest: refusing to overwrite" >&2; exit 1; }
+              echo "already published at $DEST (identical manifest): nothing to upload"
+            else
+              # parallel re-hash = sha256sum -c, one stream per core
+              [ "$(cut -c67- /tmp/expected | tr '\n' '\0' | xargs -0 -r -P "$(nproc)" -n 4 sha256sum \
+                   | LC_ALL=C sort -k2 | sha256sum)" = "$(sha256sum < /tmp/expected)" ] \
+                || { echo "weights changed since the scan" >&2; exit 1; }
+              $S3 sync "$DIR" "$DEST" --exclude SHA256SUMS --only-show-errors
+              # manifest last: its presence marks a complete copy (download-model reuses it)
+              $S3 cp SHA256SUMS "$DEST/SHA256SUMS" --only-show-errors
+            fi
             echo -n "$DEST" > /tmp/weights-uri
         volumeMounts: [{name: model-cache, mountPath: /models}]
       outputs:
@@ -585,12 +657,91 @@ spec:
 
     # GPU semaphore: limits concurrent GPU pods per GPU profile across all
     # onboardings (ConfigMap gpu-pool-limits, one key per profile, e.g. h100x1: "2").
+    # Cache key of tune + reference eval = sha256 of every input that changes their
+    # result. The preimage (inputs.txt) is stored next to the results, so a hit can
+    # be audited. A failed tune leaves no best_config.json, so it never counts as a hit.
+    - name: tune-cache
+      inputs:
+        parameters: [{name: runtime-digest}]
+        artifacts:
+          - name: prompts
+            path: /data/prompts.jsonl
+            s3: {key: "traffic-profiles/{{workflow.parameters.traffic-profile}}/prompts.jsonl"}
+      container:
+        image: registry.internal/tools/aws-cli:latest
+        command: [sh, -c]
+        env:
+          - name: S3_ENDPOINT
+            value: http://minio.internal:9000
+          - {name: AWS_ACCESS_KEY_ID,     valueFrom: {secretKeyRef: {name: s3-creds, key: access-key}}}
+          - {name: AWS_SECRET_ACCESS_KEY, valueFrom: {secretKeyRef: {name: s3-creds, key: secret-key}}}
+        args:
+          - |
+            set -e
+            h() { sha256sum | cut -c1-64; }
+            # hashed first: a failure inside the heredoc would just leave an empty value
+            PROMPTS=$(h < /data/prompts.jsonl)
+            TUNE_PY=$(h < /scripts/tune/tune_vllm.py)
+            SCORES_PY=$(h < /scripts/eval/lm_eval_scores.py)
+            cat > /tmp/inputs.txt <<EOF
+            model-id={{workflow.outputs.parameters.model-id}}
+            runtime-digest={{inputs.parameters.runtime-digest}}
+            gpu-profile={{workflow.parameters.gpu-profile}}
+            tp={{workflow.parameters.tp}}
+            traffic-profile={{workflow.parameters.traffic-profile}}
+            prompts-sha256=$PROMPTS
+            slo-ttft-p99-ms={{workflow.parameters.slo-ttft-p99-ms}}
+            slo-itl-p99-ms={{workflow.parameters.slo-itl-p99-ms}}
+            tune-max-concurrency={{workflow.parameters.tune-max-concurrency}}
+            tune-n-trials={{workflow.parameters.tune-n-trials}}
+            tune-seed-config-sha256=$(printf '%s' '{{workflow.parameters.tune-seed-config}}' | h)
+            tune-script-sha256=$TUNE_PY
+            lm-eval-tasks={{workflow.parameters.lm-eval-tasks}}
+            lm-eval-image=registry.internal/tools/lm-eval:0.4.x
+            scores-script-sha256=$SCORES_PY
+            EOF
+            cat /tmp/inputs.txt
+            PREFIX="tune-cache/{{workflow.outputs.parameters.model-slug}}/$(h < /tmp/inputs.txt | cut -c1-16)"
+            URL="s3://{{workflow.parameters.artifacts-bucket}}/$PREFIX"
+            S3="aws --endpoint-url $S3_ENDPOINT s3"
+            HIT=false
+            if [ "{{workflow.parameters.tune-cache}}" = use ] \
+               && $S3 ls "$URL/best_config.json" >/dev/null 2>&1 \
+               && $S3 ls "$URL/trials.json" >/dev/null 2>&1 \
+               && $S3 ls "$URL/reference.json" >/dev/null 2>&1; then
+              HIT=true
+            else
+              $S3 cp /tmp/inputs.txt "$URL/inputs.txt" --only-show-errors
+            fi
+            echo "tune cache $URL: hit=$HIT"
+            echo -n "$PREFIX" > /tmp/prefix
+            echo -n "$HIT" > /tmp/hit
+        volumeMounts:
+          - {name: tune-script, mountPath: /scripts/tune}
+          - {name: eval-scripts, mountPath: /scripts/eval}
+      volumes:
+        - name: tune-script
+          configMap: {name: tune-vllm-script}
+        - name: eval-scripts
+          configMap: {name: eval-scripts}
+      outputs:
+        parameters:
+          - {name: prefix, valueFrom: {path: /tmp/prefix}}
+          - {name: hit,    valueFrom: {path: /tmp/hit}}
+
+    # One GPU pod, 1 + tune-n-trials vLLM starts:
+    #   - reference pass: vLLM DEFAULT settings (only TP and max-model-len, same as the
+    #     tuned deployment); the reference-eval sidecar runs lm-eval against it with
+    #     exactly the same tasks, client and scoring code as eval-intelligence, then
+    #     the pass is benched like a trial (the defaults are a candidate too)
+    #   - Optuna trials, seeded with tune-seed-config
+    # Results go straight to the cache entry (key-only S3 outputs).
     - name: tune-vllm
       synchronization:
         semaphores:
           - configMapKeyRef: {name: gpu-pool-limits, key: "{{workflow.parameters.gpu-profile}}"}
       inputs:
-        parameters: [{name: runtime-image}]
+        parameters: [{name: runtime-image}, {name: cache-prefix}]
         artifacts:
           - name: prompts              # same traffic profile as bench-perf
             path: /data/prompts.jsonl
@@ -615,7 +766,11 @@ spec:
             --slo-itl-ms {{workflow.parameters.slo-itl-p99-ms}}
             --max-concurrency {{workflow.parameters.tune-max-concurrency}}
             --n-trials {{workflow.parameters.tune-n-trials}}
-            --out-dir /out
+            --seed-config '{{workflow.parameters.tune-seed-config}}'
+            --startup-timeout {{workflow.parameters.vllm-startup-timeout}}
+            --reference-handoff /handoff
+            --out-dir /out;
+            rc=$?; cp /handoff/lm_eval.log /out/reference-lm_eval.log 2>/dev/null; exit $rc
         # Internal PyPI mirror: the pod has no internet. Installing at runtime keeps
         # the exact scanned runtime digest (baking optuna in would change it).
         # The vllm-openai image ships without the `vllm[bench]` extra that
@@ -624,17 +779,105 @@ spec:
         env:
           - name: PIP_INDEX_URL
             valueFrom: {configMapKeyRef: {name: internal-mirrors, key: pypi}}
+          # torch.compile / CUDA graph artifacts shared by all starts of this pod
+          # (vLLM keys them by config hash): later trials skip most of the compile.
+          - name: VLLM_CACHE_ROOT
+            value: /models/.vllm-cache
         volumeMounts:
           - {name: model-cache, mountPath: /models}
           - {name: scripts, mountPath: /scripts}
+          - {name: handoff, mountPath: /handoff}
+      sidecars:
+        - name: reference-eval
+          image: registry.internal/tools/lm-eval:0.4.x     # same pinned image as eval-intelligence
+          command: [sh, -c]
+          env:
+            - name: HF_ENDPOINT              # task datasets: no internet in this pod
+              valueFrom: {configMapKeyRef: {name: internal-mirrors, key: hf}}
+          volumeMounts:
+            - {name: eval-scripts, mountPath: /scripts}
+            - {name: handoff, mountPath: /handoff}
+          args:
+            - |
+              until [ -e /handoff/ready ]; do sleep 5; done
+              MODEL=$(cat /handoff/model)
+              if lm_eval --model local-chat-completions \
+                   --model_args "model=$MODEL,base_url=http://localhost:8000/v1/chat/completions,num_concurrent=16,max_retries=3,tokenized_requests=False" \
+                   --tasks "{{workflow.parameters.lm-eval-tasks}}" \
+                   --apply_chat_template \
+                   --gen_kwargs temperature=0 \
+                   --seed 42 \
+                   --output_path /handoff/lm_eval > /handoff/lm_eval.log 2>&1 \
+                 && python3 /scripts/lm_eval_scores.py /handoff/lm_eval > /handoff/reference.json; then
+                cat /handoff/reference.json; touch /handoff/done
+              else
+                tail -50 /handoff/lm_eval.log; touch /handoff/failed
+              fi
       volumes:
         - name: scripts
           configMap: {name: tune-vllm-script}
+        - name: eval-scripts
+          configMap: {name: eval-scripts}     # lm_eval_scores.py
+        - name: handoff
+          emptyDir: {}
+      outputs:
+        # key-only S3 artifacts: bucket/endpoint from the default artifact repository
+        # (= artifacts-bucket); written whatever the exit code, best_config.json only
+        # exists on success.
+        artifacts:
+          - name: best-config
+            path: /out/best_config.json
+            optional: true
+            archive: {none: {}}
+            s3: {key: "{{inputs.parameters.cache-prefix}}/best_config.json"}
+          - name: trials
+            path: /out/trials.json
+            optional: true
+            archive: {none: {}}
+            s3: {key: "{{inputs.parameters.cache-prefix}}/trials.json"}
+          - name: reference
+            path: /out/reference.json
+            optional: true
+            archive: {none: {}}
+            s3: {key: "{{inputs.parameters.cache-prefix}}/reference.json"}
+          - name: reference-log
+            path: /out/reference-lm_eval.log
+            optional: true
+            archive: {none: {}}
+            s3: {key: "{{inputs.parameters.cache-prefix}}/reference-lm_eval.log"}
+
+    # Reads the cache entry, whether tune just wrote it or it was a hit.
+    - name: tune-result
+      inputs:
+        parameters: [{name: cache-prefix}, {name: hit}]
+        artifacts:
+          - {name: best-config, path: /in/best_config.json, s3: {key: "{{inputs.parameters.cache-prefix}}/best_config.json"}}
+          - {name: trials,      path: /in/trials.json,      s3: {key: "{{inputs.parameters.cache-prefix}}/trials.json"}}
+          - {name: reference,   path: /in/reference.json,   s3: {key: "{{inputs.parameters.cache-prefix}}/reference.json"}}
+      script:
+        image: registry.internal/tools/python:3.12
+        command: [python3]
+        source: |
+          import json, os, shutil
+          os.makedirs("/out", exist_ok=True)
+          for f in ("best_config.json", "trials.json", "reference.json"):
+              shutil.copy(f"/in/{f}", f"/out/{f}")
+          best = json.load(open("/in/best_config.json"))
+          ref = json.load(open("/in/reference.json"))
+          n = len(json.load(open("/in/trials.json")))
+          src = "cache hit, GPU step skipped" if "{{inputs.parameters.hit}}" == "true" else "tuned in this run"
+          print(f"{src}: {{inputs.parameters.cache-prefix}} ({n} starts recorded)")
+          print("best config:", json.dumps(best))
+          print("reference:", json.dumps(ref))
       outputs:
         parameters: [{name: best-config, valueFrom: {path: /out/best_config.json}}]
-        artifacts: [{name: trials, path: /out/trials.json, optional: true}]
+        artifacts:
+          - {name: trials,    path: /out/trials.json}
+          - {name: reference, path: /out/reference.json}
 
     # Writes values file into the GitOps repo and opens a PR; waits for ArgoCD Healthy.
+    # --startup-timeout (seconds) sizes the vLLM startup probe: with a fixed probe a
+    # large model is killed mid-load and restarts forever.
     # Deployments reference the runtime by digest and the weights by their
     # durable, checksummed location (never the workflow PVC).
     # For prod, the PR merge itself can be a second approval (branch protection).
@@ -657,7 +900,8 @@ spec:
             --image {{inputs.parameters.runtime-image}}
             --weights-uri {{inputs.parameters.weights-uri}}
             --vllm-config '{{inputs.parameters.config}}'
-            --wait-healthy --timeout 30m
+            --wait-healthy --timeout {{workflow.parameters.deploy-timeout}}
+            --startup-timeout {{workflow.parameters.vllm-startup-timeout}}
 
     # Security eval with garak (pin the version: probe libraries change fast,
     # and results are only comparable across models on the same garak version).
@@ -795,7 +1039,8 @@ spec:
     # Gate rules (scores normalised to 0-100):
     #   - |served - reference| > ref-tolerance   -> fail "deployment_suspect"
     #     reference = same model, same tasks, same client path, vLLM DEFAULT config
-    #     (eval-reference), so the gap is the effect of the tuned serving config.
+    #     (reference pass of the tune pod), so the gap is the effect of the tuned
+    #     serving config.
     #   - |served - model card| > ref-tolerance  -> warning only (different setup:
     #     few-shot / loglikelihood vs chat + generative CoT, not comparable for a gate)
     #   - L3 domain drop vs prod baseline > domain-max-drop -> fail
@@ -822,7 +1067,7 @@ spec:
             path: /baseline/summary.json
             optional: true
             s3: {key: "intelligence-baselines/current/summary.json"}
-          - name: reference             # from eval-reference: {"task": score_0_100}
+          - name: reference             # from tune-result: {"task": score_0_100}
             path: /ref/reference.json
           - name: model-card-ref        # published scores, informational: {"task": score_0_100}
             path: /ref/model_card.json
@@ -1011,62 +1256,6 @@ spec:
           configMap: {name: eval-scripts}     # lm_eval_scores.py
       outputs:
         artifacts: [{name: lm-eval, path: /out, optional: true}]   # see bench-perf
-
-    # Reference eval: vLLM with DEFAULT settings (only TP and max-model-len, same
-    # as the tuned deployment) as a sidecar, lm-eval in the main container hitting
-    # localhost with exactly the same tasks, client and scoring code.
-    - name: eval-reference
-      synchronization:
-        semaphores:
-          - configMapKeyRef: {name: gpu-pool-limits, key: "{{workflow.parameters.gpu-profile}}"}
-      inputs:
-        parameters: [{name: runtime-image}]
-      # GPU on the vLLM sidecar; parameterised quantity -> podSpecPatch (see tune-vllm)
-      podSpecPatch: '{"containers":[{"name":"vllm","resources":{"limits":{"nvidia.com/gpu":"{{workflow.parameters.tp}}"}}}]}'
-      sidecars:
-        - name: vllm
-          image: "{{inputs.parameters.runtime-image}}"
-          command: [vllm, serve]
-          args:
-            - "/models/{{workflow.parameters.hf-repo}}"
-            - --served-model-name
-            - reference
-            - --port
-            - "8000"
-            - --tensor-parallel-size
-            - "{{workflow.parameters.tp}}"
-            - --max-model-len
-            - "8192"
-          volumeMounts: [{name: model-cache, mountPath: /models}]
-      container:
-        image: registry.internal/tools/lm-eval:0.4.x     # same pinned image as eval-intelligence
-        command: [sh, -c]
-        env:
-          - name: HF_ENDPOINT              # task datasets: no internet in this pod
-            valueFrom: {configMapKeyRef: {name: internal-mirrors, key: hf}}
-        volumeMounts: [{name: scripts, mountPath: /scripts}]
-        args:
-          - |
-            set -e
-            mkdir -p /out
-            for i in $(seq 1 120); do
-              python3 -c "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)" 2>/dev/null && break
-              sleep 10
-            done
-            lm_eval --model local-chat-completions \
-              --model_args model=reference,base_url=http://localhost:8000/v1/chat/completions,num_concurrent=16,max_retries=3,tokenized_requests=False \
-              --tasks "{{workflow.parameters.lm-eval-tasks}}" \
-              --apply_chat_template \
-              --gen_kwargs temperature=0 \
-              --seed 42 \
-              --output_path /out/lm_eval
-            python3 /scripts/lm_eval_scores.py /out/lm_eval > /out/reference.json
-            cat /out/reference.json
-      volumes:
-        - name: scripts
-          configMap: {name: eval-scripts}
-      outputs:
-        artifacts: [{name: reference, path: /out/reference.json}]
 
     # Formal perf bench with GuideLLM (pinned 0.8.0).
     # - Replays real traffic exported from OTEL traces (prod/HPRD gateway, Langfuse...)
