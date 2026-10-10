@@ -4,7 +4,9 @@ Renders the base (`kubectl kustomize .`) into local/build/onboarding.yaml with t
 local deviations below. The base files are never edited by this script.
 
 Local deviations (and why):
-  1. model-cache PVC: storage class `standard`, RWO, 50Gi    (single node, no CephFS)
+  1. clusters: HPRD / prod = namespaces model-hprd / model-prod behind their own
+     Gateways (kserve/gw-hprd, kserve/gw-prod); gateway URLs looked up from the
+     Envoy Services                                           (one minikube, three "clusters")
   2. gpu-pool-limits: add `rtx5090x1: "1"`                    (one GPU: serialize GPU pods)
   3. internal-mirrors -> public PyPI / HF / trivy DB         (no internal mirrors)
   4. sync-runtime / scan-image use CA-carrying images          (registry.internal has a local CA)
@@ -12,6 +14,7 @@ Local deviations (and why):
   6. smaller budgets: tune --n-trials 4 --num-prompts 200,
      garak: one probe per family, GuideLLM --max-seconds 30   (minutes instead of hours)
 """
+import json
 import re
 import subprocess
 import sys
@@ -38,11 +41,31 @@ def sub(text: str, old: str, new: str, what: str) -> str:
     return text.replace(old, new)
 
 
+def gateway_url(gw: str) -> str:
+    out = subprocess.check_output(
+        ["kubectl", "-n", "envoy-gateway-system", "get", "svc", "-o", "json",
+         "-l", f"gateway.envoyproxy.io/owning-gateway-name={gw},gateway.envoyproxy.io/owning-gateway-namespace=kserve"],
+        text=True)
+    items = json.loads(out)["items"]
+    if len(items) != 1:
+        sys.exit(f"render: expected one Envoy Service for Gateway kserve/{gw}, got {len(items)} "
+                 "(run local/infra/kserve/install.sh)")
+    return f"http://{items[0]['metadata']['name']}.envoy-gateway-system.svc"
+
+
+LOCAL_PARAMS = {
+    "hprd-gateway-ref": "kserve/gw-hprd",
+    "prod-gateway-ref": "kserve/gw-prod",
+}
+
+
 def patch_workflow(wf: dict) -> dict:
     spec = wf["spec"]
-    pvc = spec["volumeClaimTemplates"][0]["spec"]
-    pvc.update(accessModes=["ReadWriteOnce"], storageClassName="standard",
-               resources={"requests": {"storage": "50Gi"}})
+    local = {**LOCAL_PARAMS, "hprd-gateway-url": gateway_url("gw-hprd"),
+             "prod-gateway-url": gateway_url("gw-prod")}
+    for prm in spec["arguments"]["parameters"]:
+        if prm["name"] in local:
+            prm["value"] = local[prm["name"]]
 
     t = {x["name"]: x for x in spec["templates"]}
     t["sync-runtime"]["container"]["image"] = "registry.internal/tools/skopeo:latest"

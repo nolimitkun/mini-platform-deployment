@@ -20,8 +20,12 @@ configMapGenerator:
   # --- pipeline scripts ---
   - name: model-scan-script
     files: [scripts/scan_model.py]
-  - name: tune-vllm-script
-    files: [scripts/tune_vllm.py]
+  - name: tune-vllm-script            # the tuner imports the renderer
+    files: [scripts/tune_vllm.py, scripts/render_llmisvc.py]
+  - name: render-llmisvc-script       # gitops-deploy
+    files: [scripts/render_llmisvc.py]
+  - name: serving-probe-script        # probe-serving
+    files: [scripts/serving_probe.py]
   - name: eval-scripts
     files: [scripts/lm_eval_scores.py]
   - name: publish-model-page-script

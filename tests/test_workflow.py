@@ -112,7 +112,6 @@ def test_resource_quantities_are_literal():
             for v in node:
                 walk(v)
     walk(WF["spec"]["templates"])
-    assert "nvidia.com/gpu" in TEMPLATES["tune-vllm"]["podSpecPatch"]
 
 
 def test_no_shared_hardcoded_endpoint():
@@ -138,9 +137,11 @@ def test_prepare_slug_is_dns1123(tmp_path, repo):
     assert len(slug) <= 63
     assert re.fullmatch(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?", slug), slug
     assert out["model-id"].endswith("@0e9e39f249a16976918f6564b8830bc894c89659")
-    slug = re.sub(r"[^a-z0-9._-]", "--", repo.lower())
-    assert out["weights-uri"] == ("s3://{{workflow.parameters.weights-bucket}}/models/"
-                                  f"{slug}/0e9e39f249a16976918f6564b8830bc894c89659")
+    path = "models/" + re.sub(r"[^a-z0-9._-]", "--", repo.lower()) + "/0e9e39f249a16976918f6564b8830bc894c89659"
+    assert out["weights-path"] == path
+    assert out["weights-uri"] == "pvc://{{workflow.parameters.serving-weights-pvc}}/" + path
+    assert out["hprd-url"].endswith(f"/{{{{workflow.parameters.hprd-namespace}}}}/{slug}")
+    assert out["tune-url"].endswith(f"/{slug}-tune")
 
 
 def test_prepare_rejects_branch_names(tmp_path):
@@ -158,13 +159,34 @@ def test_optional_inputs_checked_with_isfile():
         assert f"[ -e {path} ]" not in SRC, path
 
 
-def test_one_gpu_pod_before_hprd():
-    # HPRD holds a GPU outside the semaphore: it starts only after the one GPU pod
-    # (tune, which also serves the reference eval) is done or skipped.
-    gpu = {n for n, t in TEMPLATES.items() if "nvidia.com/gpu" in yaml.dump(t)}
-    assert gpu == {"tune-vllm"}, gpu
+def test_tools_cluster_runs_no_gpu_pod():
+    # GPUs live in the HPRD / prod clusters: tuning drives LLMInferenceServices there
+    gpu = {n for n, t in TEMPLATES.items() if "nvidia.com/gpu" in yaml.dump(t) or "podSpecPatch" in t}
+    assert not gpu, gpu
+    assert "--backend llmisvc" in TEMPLATES["tune-vllm"]["container"]["args"][0]
+    # the HPRD release holds GPUs outside the semaphore: only after tuning is done
     hprd = next(t for t in DAG if t["name"] == "deploy-hprd")
     assert deps(hprd) == {"tune-result"}
+    assert TEMPLATES["tune-vllm"]["synchronization"]["semaphores"]
+
+
+def test_one_renderer_for_trials_and_releases():
+    kust = (ROOT / "kustomization.yaml").read_text()
+    assert "scripts/render_llmisvc.py" in kust
+    assert "render_llmisvc.py" in TEMPLATES["gitops-deploy"]["container"]["args"][0]
+    for name in ("tune-vllm", "gitops-deploy"):
+        args = TEMPLATES[name]["container"]["args"][0]
+        for prm in ("parallelism", "load-format", "compile-cache-pvc", "vllm-startup-timeout"):
+            assert f"{{{{workflow.parameters.{prm}}}}}" in args, (name, prm)
+    for t in DAG:
+        if t["template"] == "gitops-deploy":
+            params = {p["name"]: p["value"] for p in t["arguments"]["parameters"]}
+            assert params["namespace"].startswith("{{workflow.parameters.") and params["gateway-ref"]
+
+
+def test_no_in_cluster_service_urls():
+    # HPRD / prod are other clusters: only gateway URLs
+    assert "svc.cluster.local" not in SRC
 
 
 def test_tune_results_only_come_from_the_cache_entry():
@@ -191,14 +213,16 @@ def test_cache_key_covers_every_tune_input():
     key = TEMPLATES["tune-cache"]["container"]["args"][0]
     used = set(re.findall(r"workflow\.parameters\.([a-z0-9-]+)", tune))
     no_effect = {"vllm-startup-timeout",
-                 "hf-repo"}            # path only; the model-id (repo@revision) is in the key
+                 "hf-repo",            # path only; the model-id (repo@revision) is in the key
+                 # where the trial runs / is reached, not what is measured (serving-stack is)
+                 "hprd-namespace", "hprd-gateway-url", "hprd-gateway-ref", "compile-cache-pvc"}
     for prm in used - no_effect:
         assert f"{{{{workflow.parameters.{prm}}}}}" in key or f"'{{{{workflow.parameters.{prm}}}}}'" in key, prm
     assert "{{workflow.outputs.parameters.model-id}}" in key
     assert "{{inputs.parameters.runtime-digest}}" in key
     sidecar = TEMPLATES["tune-vllm"]["sidecars"][0]
     assert f"lm-eval-image={sidecar['image']}" in key
-    assert "tune_vllm.py" in key and "lm_eval_scores.py" in key
+    assert "tune_vllm.py" in key and "lm_eval_scores.py" in key and "render_llmisvc.py" in key
 
 
 def test_reference_eval_matches_eval_intelligence():
@@ -217,20 +241,29 @@ def test_startup_timeouts_are_parameters():
     # a hard-coded probe / wait kills a TB-class model in the middle of its load
     assert "--startup-timeout {{workflow.parameters.vllm-startup-timeout}}" in \
         TEMPLATES["tune-vllm"]["container"]["args"][0]
+    assert "--startup-timeout {{workflow.parameters.vllm-startup-timeout}}" in \
+        TEMPLATES["gitops-deploy"]["container"]["args"][0]
     for name in ("gitops-deploy", "gitops-rollback"):
-        args = TEMPLATES[name]["container"]["args"][0]
-        assert "--startup-timeout {{workflow.parameters.vllm-startup-timeout}}" in args, name
-        assert "--timeout {{workflow.parameters.deploy-timeout}}" in args, name
+        assert "--timeout {{workflow.parameters.deploy-timeout}}" in TEMPLATES[name]["container"]["args"][0], name
 
 
-def test_weights_uri_defined_once():
+def test_weights_published_by_rename_on_the_nas():
     for name in ("download-model", "publish-weights"):
         args = TEMPLATES[name]["container"]["args"][0]
-        assert "{{workflow.outputs.parameters.weights-uri}}" in args, name
-        assert "models/$SLUG" not in args, name
-    # publish uploads the manifest last: download-model treats it as "copy complete"
+        assert "/weights/{{workflow.outputs.parameters.weights-path}}" in args, name
+        assert "aws " not in args and "s3://" not in args, name        # no copy to object storage
     pub = TEMPLATES["publish-weights"]["container"]["args"][0]
-    assert pub.index("--exclude SHA256SUMS") < pub.index('cp SHA256SUMS "$DEST/SHA256SUMS"')
+    assert 'mv -T "$SRC" "$DEST"' in pub and "chmod -R a-w" in pub
+    assert pub.index("weights changed since the scan") < pub.index("mv -T")
+    # an already-published revision is re-hashed, not downloaded again
+    dl = TEMPLATES["download-model"]["container"]["args"][0]
+    assert dl.index('if [ -f "$PUB/SHA256SUMS" ]') < dl.index("hf download")
+    # serving clusters never see the read-write claim
+    assert {"name": "weights", "persistentVolumeClaim": {"claimName": "{{workflow.parameters.weights-pvc-rw}}"}} \
+        in WF["spec"]["volumes"]
+    for name in ("scan-model", "compat-check", "tune-vllm"):
+        mounts = [m for m in TEMPLATES[name]["container"]["volumeMounts"] if m["name"] == "weights"]
+        assert mounts and mounts[0].get("readOnly") is True, name
 
 
 def test_offline_steps_get_their_mirrors():
@@ -240,3 +273,31 @@ def test_offline_steps_get_their_mirrors():
     assert "HF_ENDPOINT" in env("eval-intelligence")
     sidecar = TEMPLATES["tune-vllm"]["sidecars"][0]
     assert "HF_ENDPOINT" in {e["name"] for e in sidecar["env"]}
+
+
+GITOPS_FLAGS = {"--env", "--name", "--manifest", "--remove", "--if-exists", "--rollback",
+                "--wait-healthy", "--timeout"}
+
+
+def test_gitops_promote_calls_use_only_the_contract():
+    # a stale flag makes argparse exit 2: the exit handler then never frees HPRD
+    for name, t in TEMPLATES.items():
+        args = (t.get("container") or {}).get("args", [""])[0]
+        if "gitops-promote" not in args:
+            continue
+        call = args[args.index("gitops-promote"):]
+        flags = set(re.findall(r"(?<![\w-])--[a-z][a-z-]*", call))
+        assert flags <= GITOPS_FLAGS, (name, flags - GITOPS_FLAGS)
+
+
+def test_serving_probe_gates_the_page_and_runs_before_the_bench():
+    by_name = {t["name"]: t for t in DAG}
+    assert deps(by_name["probe-serving"]) == {"deploy-hprd"}
+    assert "probe-serving" in deps(by_name["bench-perf"]) and "probe-serving" in deps(by_name["publish-model-page"])
+    pub = (ROOT / "scripts" / "publish_model_page.py").read_text()
+    assert '"probe-serving"' in pub.split("REQUIRED")[1].split("]")[0]
+    probe = TEMPLATES["probe-serving"]["container"]["args"][0]
+    assert "{{workflow.outputs.parameters.hprd-url}}" in probe   # through the gateway, like users
+    # the drop only shows under load: the probe must bring the production load itself
+    assert "--total-concurrency {{workflow.parameters.tune-max-concurrency}}" in probe   # AT production load
+    assert "--load-prompts /data/prompts.jsonl" in probe

@@ -502,6 +502,8 @@ def main():
         adapt_summary("eval-intelligence", "/in/intelligence/summary.json",
                       {"name": "lm-eval-harness+judge"}, ["scores", "domain"], ctx,
                       evidence_dir="/in/intelligence"),
+        adapt_summary("probe-serving", "/in/serving/summary.json", {"name": "serving_probe"},
+                      ["invalid_rate", "requests", "invalid", "kinds"], ctx, evidence_dir="/in/serving"),
         adapt_summary("bench-perf", "/in/perf/summary.json",
                       {"name": "guidellm"}, ["max_sustainable_req_per_s", "slo"], ctx,
                       evidence_dir="/in/perf"),
@@ -509,7 +511,8 @@ def main():
 
     # Every step's evidence is required for Gate 2: a step that crashed before writing
     # its summary (e.g. bench-perf) must stop the pipeline, not silently vanish.
-    REQUIRED = ["scan-model", "scan-image", "tune", "eval-security", "eval-intelligence", "bench-perf"]
+    REQUIRED = ["scan-model", "scan-image", "tune", "eval-security", "eval-intelligence",
+                "probe-serving", "bench-perf"]
     present = {e["step"] for e in envelopes}
     envelopes += [envelope(s, ctx, {"name": "n/a"}, "missing", {},
                            findings=["no result: the step failed before producing its summary"])

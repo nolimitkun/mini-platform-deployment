@@ -27,20 +27,20 @@
 
 ```mermaid
 flowchart TD
-    P[prepare<br/>model-id / slug / endpoints / weights-uri] --> D[download-model<br/>已发布则从内部存储复制<br/>+ HF checksum 校验]
+    P[prepare<br/>model-id / slug / gateway URL / weights-uri] --> D[download-model<br/>NAS staging，已发布则不下载<br/>+ HF checksum 校验]
     P --> R[sync-runtime<br/>vLLM 镜像, 固定 digest]
     D --> S[scan-model<br/>静态扫描]
-    S --> W[publish-weights<br/>持久存储]
+    S --> W[publish-weights<br/>NAS 上原子 rename，只写一次]
     R --> I[scan-image<br/>Trivy]
     W --> C[compat-check]
     I --> C
     C --> N1[notify]
     N1 --> G1{{Gate 1<br/>安全审批}}
     G1 --> TC[tune-cache<br/>算缓存 key]
-    TC -->|未命中| T[tune<br/>参考评测 + Optuna 调优<br/>同一个 GPU pod]
+    TC -->|未命中| T[tune<br/>HPRD 集群上的 trial LLMISVC<br/>参考评测 + Optuna 调优]
     TC -->|命中: 跳过 GPU| TR
     T --> TR[tune-result<br/>读缓存条目]
-    TR --> H[deploy-hprd]
+    TR --> H[deploy-hprd<br/>LLMISVC，GitOps]
     H --> ES[eval-security<br/>garak]
     H --> EI[eval-intelligence<br/>lm-eval + 领域评测]
     ES --> B[bench-perf<br/>GuideLLM, 独占实例]
@@ -48,13 +48,25 @@ flowchart TD
     B --> MP[publish-model-page]
     MP --> N2[notify]
     N2 --> G2{{Gate 2<br/>上线审批}}
-    G2 --> DP[deploy-prod]
+    G2 --> DP[deploy-prod<br/>LLMISVC，GitOps]
     DP --> ST[smoke-test-prod]
     ST -->|通过| MK[mark-prod] --> PB[promote-baselines]
     ST -->|失败| RB[rollback-prod] --> MR[mark-rolled-back]
 ```
 
-任何失败、Gate 被拒或超时，都会触发 `onExit` 处理：发送通知，并下线 HPRD 上的候选模型以释放 GPU。
+任何失败、Gate 被拒或超时，都会触发 `onExit` 处理：发送通知，下线 HPRD 上的候选模型和调优 trial 以释放 GPU，并清理本次在 NAS 上未发布的下载。
+
+### 部署拓扑
+
+| | 工具集群 | HPRD 集群 | prod 集群 |
+|---|---|---|---|
+| 运行什么 | Argo Workflows 和所有 step（没有 GPU） | KServe LLMInferenceService：候选 `<slug>`、调优 trial `<slug>-tune` | KServe LLMInferenceService `<slug>` |
+| 权重（NAS） | PVC `weights-pvc-rw`，读写：下载、扫描、发布 | PVC `serving-weights-pvc`，**只读**挂载，`model.uri=pvc://…` | 同 HPRD |
+| 怎么到达 | — | Gateway：`hprd-gateway-url/<ns>/<name>/v1/...` | Gateway：`prod-gateway-url/<ns>/<name>/v1/...` |
+| 怎么部署 | — | 正式版本走 GitOps（`gitops-promote`）；调优 trial 用只限 HPRD namespace 的 kubeconfig（Secret `hprd-tune-kubeconfig`）直接 apply | GitOps |
+
+- 所有 LLMInferenceService 都由 `scripts/render_llmisvc.py` 生成：调优 trial 和正式部署是同一份 spec，调出来的配置就是上线的配置。
+- 每个 serving 集群有一个 RWX 的编译缓存 PVC（`compile-cache-pvc`），同一集群的所有启动（trial 之间、跨 run）共享 torch.compile 结果。
 
 ---
 
@@ -63,8 +75,8 @@ flowchart TD
 | 环节 | 选择 | 理由 | 备选 |
 |---|---|---|---|
 | Pipeline 引擎 | **Argo Workflows** | K8s 原生，DAG 并行，`suspend` 做人工 Gate，artifact 传递，与 ArgoCD 同一生态 | Kubeflow Pipelines（HITL 弱）、Tekton（偏 CI）、Temporal（过重） |
-| 部署 | **GitOps PR → ArgoCD** | 部署即 Git 变更，审计链完整；prod 的 PR 合并可作为第二道审批 | — |
-| 调优 | **Optuna + `vllm bench serve`** | 贝叶斯搜索比网格省轮次；在一个 GPU pod 内循环，每轮不必走 GitOps | — |
+| 部署 | **KServe LLMInferenceService，GitOps PR → ArgoCD** | 部署即 Git 变更，审计链完整；prod 的 PR 合并可作为第二道审批；llm-d 调度器 + Gateway API，原生支持多机（LWS） | — |
+| 调优 | **Optuna + `vllm bench serve`** | 贝叶斯搜索比网格省轮次；trial 直接更新 HPRD 上的一个 LLMISVC，不走 GitOps，测的是上线时的同一条 serving 路径 | — |
 | 性能压测 | **GuideLLM**（固定 v0.8.0） | vLLM 官方项目，可回放真实 trace，多档速率 sweep，Agent / tool calling 场景 | AIPerf、inference-perf |
 | 安全评测 | **garak**（固定 0.17.0） | 面向模型 endpoint 的漏洞扫描，CLI 易集成 | 应用层用 Promptfoo；多轮攻击用 Giskard / DeepTeam |
 | 智能评测 | **lm-evaluation-harness** + 内部领域评测集 | 业界事实标准，结果可与公开分数对照；领域集用内部 judge 打分 | Inspect、lighteval |
@@ -87,10 +99,13 @@ flowchart TD
 | **告警**（交 Gate 1 判断） | 白名单之外的文件、license 不在允许列表、权重总大小与 index 不符 |
 
 - pickle 和自定义代码可以通过 `allow-pickle` / `allow-remote-code` 参数显式放行，放行记录会保留在运行参数和扫描结果中。
-- 扫描通过后，权重会上传到 `s3://<weights-bucket>/models/<slug>/<revision>/`（`weights-uri`，由 `prepare` 统一计算），所有部署都从这里取。这个位置只写一次：
-  - `SHA256SUMS` 最后上传，它存在才表示副本完整；
-  - 重跑同一 revision 时，`download-model` 从这里复制而不是再从 Hugging Face 下载，之后的校验完全相同（重新计算 checksum，与已发布清单、HF 公布的 sha256 分别比对）；
-  - `publish-weights` 发现清单相同就不再上传，不同则失败。
+- **权重只在共享 NAS 上存一份，整个流程不复制**：
+  - 下载到 `/weights/.staging/<weights-path>-<workflow>`，扫描通过后，`publish-weights` 在同一文件系统上用 `mv -T` **原子改名**为 `/weights/models/<slug>/<revision>`（`weights-path`），再去掉写权限。读者永远看不到半个目录；
+  - serving 集群用 `model.uri=pvc://<serving-weights-pvc>/<weights-path>`，KServe 直接只读挂载（subPath），没有 storage-initializer 拷贝；
+  - vLLM 用 `--load-format runai_streamer`（`load-format` 参数）并发大块读取，单流读 safetensors 用不满 NAS 带宽；
+  - 重跑同一 revision：已发布就**不再下载**，`download-model` 对已发布目录重新计算 checksum，与清单、HF 公布的 sha256 比对，校验和首次完全相同；
+  - 已发布且清单相同 → 丢弃 staging；清单不同 → 失败（只写一次）。
+- 生产环境的不可变性：`models/` 开 NAS 快照 / WORM；serving 集群只读挂载；只有本 workflow 的 SA 能写。
 - 计算和校验 checksum 都按 CPU 核数并行：单个 sha256 流读不满 1 GB/s，TB 级 checkpoint 有几百个分片。
 
 ### 2. Runtime 同步
@@ -111,18 +126,19 @@ flowchart TD
 
 ### 4. 调优循环
 
-- 在一个 GPU pod 内完成：启动 `vllm serve` → bench → 打分 → kill → 换参数，由 Optuna（TPE）驱动。
+- tune pod 在工具集群上（CPU），每个 trial = 对 HPRD 集群上同一个 LLMISVC `<slug>-tune` 的一次滚动更新 → 通过 HPRD Gateway bench → 打分，由 Optuna（TPE）驱动；结束时删除 trial 对象（exit handler 也会兜底删除）。
+- **就绪判断不能用 LLMISVC 的 `Ready` 条件**：为了在 GPU 占满时不死锁，spec 设了 `maxSurge: 0 / maxUnavailable: 1`，副作用是 Deployment 在 0 个 pod 就绪时也算 Available，LLMISVC 随之显示 Ready。所以每个 pod 带 `ONBOARDING_SPEC`（spec 的哈希），"已上线" = 所有 workload pod 都是新哈希且 Ready、旧 pod 已退出，并且 Gateway 上 `/v1/models` 能返回该模型（`render_llmisvc.rollout_state`，调优和 gitops-promote 共用）。
 - **启动次数是主要成本**：每次启动都要加载全部权重、torch.compile、捕获 CUDA graph，TB 级 MoE 一次就是几十分钟。所以：
   - **参考评测合并进来**：第一次启动用 vLLM 默认配置，sidecar 中的 lm-eval 对它跑参考评测（与 `eval-intelligence` 同镜像、同任务、同计分脚本），之后再对它 bench，默认配置也是候选。总启动次数 = 1 + `tune-n-trials`。
-  - **结果缓存**：`tune-cache` 对所有影响结果的输入（model-id、runtime digest、GPU 规格、TP、画像 prompts 的 sha256、SLO、并发、trial 数、seed、两个脚本、lm-eval 任务与镜像）算 sha256，结果存在 `s3://<artifacts-bucket>/tune-cache/<slug>/<key>/`，旁边的 `inputs.txt` 就是 key 的原文。命中时整个 GPU 步骤跳过；`tune-cache=refresh` 强制重跑。失败的 tune 不会留下 `best_config.json`，不算命中。
+  - **结果缓存**：`tune-cache` 对所有影响结果的输入（model-id、runtime digest、GPU 规格、parallelism、load-format、serving-stack、画像 prompts 的 sha256、SLO、并发、trial 数、seed、三个脚本、lm-eval 任务与镜像）算 sha256，结果存在 `s3://<artifacts-bucket>/tune-cache/<slug>/<key>/`，旁边的 `inputs.txt` 就是 key 的原文。命中时整个 GPU 步骤跳过；`tune-cache=refresh` 强制重跑。失败的 tune 不会留下 `best_config.json`，不算命中。
   - **seed**：`tune-seed-config` 让 Optuna 先试已知好的配置，可以直接填上一版 prod 的 `best_config.json`（非搜索空间的键会被忽略）。有好的 seed 时，几个 trial 就够了；`tune-n-trials=0` 表示只用默认配置。
-  - **编译缓存**：`VLLM_CACHE_ROOT` 放在 PVC 上，同一 pod 内的后续启动复用编译结果。
+  - **编译缓存**：`VLLM_CACHE_ROOT` 指向 serving 集群的 `compile-cache-pvc`，trial 之间和跨 run 都复用编译结果（本地实测第二次启动 torch.compile 0.48 s）。
   - 每次启动的耗时记在 trials 的 `startup_s` 里，模型页可见。
 - **启动超时是参数**（`vllm-startup-timeout`，秒）：调优和部署的 startup probe 都用它。写死的超时会在大模型加载到一半时杀掉 pod，然后无限重启。
 - **目标函数**：在**固定并发**（`tune-max-concurrency`，即该画像预期的生产并发）下，p99 TTFT / ITL 满足 SLO 的前提下最大化吞吐；起不来或 OOM 的组合记 0 分，循环继续。
   - 不能用无限速率突发来测：那样 p99 TTFT 几乎全是排队时间，所有配置都过不了 SLO，吞吐本身也会因过载下降。
   - 一个 trial 都没测出数据时（例如 bench 依赖缺失），按工具故障退出（exit 3），不会误报成"没有配置满足 SLO"。
-- **搜索空间**：`max-num-seqs`、`max-num-batched-tokens`、`gpu-memory-utilization`、`enable-chunked-prefill`、`kv-cache-dtype`。TP 和 `max-model-len` 由硬件和业务固定，不参与搜索。
+- **搜索空间**：`max-num-seqs`、`max-num-batched-tokens`、`gpu-memory-utilization`、`enable-chunked-prefill`、`kv-cache-dtype`。`parallelism`（TP/PP/DP/EP）和 `max-model-len` 由硬件和业务固定，不参与搜索。
 - **负载画像与 SLO 是 workflow 参数，调优和压测共用**（`traffic-profile`、`slo-*`）。同一画像在 S3 下存两份文件，必须从同一份流量导出：
   - `traffic-profiles/<profile>/prompts.jsonl`：调优用；
   - `traffic-profiles/<profile>/trace.json`：GuideLLM 回放用。
@@ -179,7 +195,8 @@ flowchart TD
   - 注意：策略要靠 CNI 执行（Calico、Cilium 等）。minikube 默认的 bridge CNI **不会执行**这些策略，本地实测没有标签的 pod 照样能访问外网。
 - **数据不出内网**：judge 模型、评测和压测全部在内部完成。
 - **供应链**：所有工具镜像都应从内部仓库按 digest 引用（目前的 `:latest` 是占位符），并用 Kyverno 或 Gatekeeper 强制执行。
-- **并发**：同一模型同时只能有一个 onboarding（互斥锁）；GPU pod 的总并发按 GPU 规格限制（信号量，`gpu-pool-limits`）。HPRD 实例占用的 GPU 不在信号量管理范围内，所以 `deploy-hprd` 在唯一的 GPU pod（`tune`）结束或被跳过之后才开始。
+- **并发**：同一模型同时只能有一个 onboarding（互斥锁）；GPU pod 的总并发按 GPU 规格限制（信号量，`gpu-pool-limits`）。信号量限制的是调优 trial 占用的 HPRD GPU；HPRD 候选占用的 GPU 不在信号量管理范围内，所以 `deploy-hprd` 在调优结束（trial 已删除）或被跳过之后才开始。
+- **集群隔离**：pipeline 只通过 Gateway 访问 HPRD / prod；调优凭据只能在 HPRD 的 namespace 里操作 LLMISVC，碰不到 prod，也读不了 secret。
 
 ---
 
@@ -269,7 +286,15 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 |---|---|---|
 | `hf-repo` / `hf-revision` | — | 必填，revision 必须是完整 commit sha |
 | `vllm-version` | — | 必填，镜像 tag，同步后改用 digest |
-| `gpu-profile` / `tp` | `h100x1` / `1` | 对应 `gpu-pool-limits` 中的 key |
+| `gpu-profile` | `h100x1` | 对应 `gpu-pool-limits` 中的 key |
+| `parallelism` | `{"tensor": 1}` | LLMISVC `spec.parallelism`；pipeline > 1 或 data > dataLocal 时生成多机 worker |
+| `hprd-gateway-url` / `prod-gateway-url` | — | 各集群 inference gateway 的地址 |
+| `hprd-namespace` / `prod-namespace` | `model-hprd` / `model-prod` | |
+| `hprd-gateway-ref` / `prod-gateway-ref` | `""` | `namespace/name`，空 = KServe 默认 gateway |
+| `weights-pvc-rw` / `serving-weights-pvc` | `model-weights-rw` / `model-weights` | NAS：工具集群读写 / serving 集群只读 |
+| `load-format` | `runai_streamer` | vLLM 权重加载方式 |
+| `compile-cache-pvc` | `vllm-compile-cache` | 各 serving 集群的编译缓存 |
+| `serving-stack` | `kserve-v0.21.0` | 记入调优缓存 key |
 | `traffic-profile` | `rag` | 调优与压测共用 |
 | `slo-ttft-p99-ms` / `slo-itl-p99-ms` | `2000` / `50` | 调优、压测、smoke test 共用 |
 | `tune-max-concurrency` | `64` | 调优时的固定并发（画像对应的生产并发） |
@@ -292,12 +317,15 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] 所有工具镜像镜像到内部仓库，替换成 `@sha256:` 引用；配置准入策略
 - [ ] 实现审批 sensor（Argo Events）：写入 `approval-<workflow>-<gate>` ConfigMap → resume `wait` 节点；校验四眼原则
 - [ ] RBAC：只有 sensor 的 service account 能 resume workflow
-- [ ] 实现 `gitops-promote`，支持参数：`--env --name --model-id --image --weights-uri --vllm-config --wait-healthy --timeout --startup-timeout`（用来设 startup probe）、`--remove --if-exists`、`--rollback`。忽略 best config 中的 `model_id` / `traffic_profile` / `max_concurrency` / `slo` / `metrics`（元数据）
+- [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback`。gitops-cli 镜像需要 python3
+- [ ] 每个 serving 集群：KServe（LLMInferenceService）、Gateway、指向同一 NAS export 的只读 PV/PVC、RWX 编译缓存 PVC、`<env>-model-key` Secret
+- [ ] **Envoy AI Gateway 必须包含 [envoyproxy/ai-gateway#2595](https://github.com/envoyproxy/ai-gateway/pull/2595)**（v1.2.0 及以前都没有）：否则同一个 InferencePool 的 EPP ext_proc filter 按路由 match 重复（KServe 的路由有 16 个 match），每个请求 16 个 EPP 流，约 64 并发起出现 HTTP 500 和空 body。`probe-serving` 会拦下这种情况（见 local/RUN_REPORT.md §6）
+- [ ] 工具集群：NAS 的读写 PV/PVC；HPRD 调优用的 kubeconfig（只授予 HPRD namespace 里 llminferenceservices 和 pods 的权限）放进 Secret `hprd-tune-kubeconfig`
 - [ ] `publish_model_page.py` 的 `publish_page` 只推送了分支，需要补上开 PR / MR 的调用
 
 **按环境调整**
 
-- [ ] `prepare` 中 HPRD / PROD 的服务地址格式，改成你们 chart 实际的 Service 命名
+- [ ] `hprd-gateway-url` / `prod-gateway-url`，以及 Gateway 的路由格式（KServe 默认 `<gateway>/<namespace>/<name>`）
 - [ ] RWX 存储类（模板中默认为 `ocs-storagecluster-cephfs`）
 - [ ] `networkpolicy.yaml` 中的网段和 DNS 选择器；如果出网必须走代理，替换 `0.0.0.0/0`
 - [ ] `kustomization.yaml` 中的 `gpu-pool-limits` 和内部 PyPI 地址
@@ -328,7 +356,8 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - **function calling 评测（BFCL）**：需要单独的 step，输出同样格式的 summary。
 - **应用层红队**：RAG 的间接注入、工具滥用等，用 Promptfoo 在应用上线流程里测，不在本 pipeline 范围。
 - **GPU 占用**：只有 `tune` 一个 GPU pod（受信号量约束）；缓存命中时不占 GPU。
-- **大模型的后续优化**（尚未实现）：prod 原地晋升 HPRD 实例（免一次冷启动）、部署从 S3 流式加载或节点本地预热（免整份权重复制到 emptyDir）、跨 run 共享编译缓存、多机部署（LeaderWorkerSet）及 PP/EP 搜索维度。
+- **大模型的后续优化**（尚未实现）：节点本地 NVMe 预热（KServe LocalModelCache，需先确认 LLMISVC 支持）、按 TP/PP 布局预切分权重（`sharded_state`）、把 PP/EP 加进调优搜索空间。prod 在另一个集群，无法原地接管 HPRD 实例。
+- **多机**：渲染和 KServe webhook 的 server dry-run 已验证（DP worker、PP worker），本地单卡没有实际跑过多机。
 - **AI-BOM**：CycloneDX ML-BOM 尚未生成。
 - **index.json 并发写**：靠同一模型的互斥锁保证；建议在 bucket 上开启 versioning 和 Object Lock。
 - **Gate 审批记录**：已作为 artifact 输出，但尚未渲染到模型页上。

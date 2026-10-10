@@ -2,169 +2,148 @@
 """
 gitops-promote — LOCAL stand-in for the GitOps promotion CLI the workflow calls.
 
-The real tool writes a values file into the GitOps repo, opens a PR and waits for
-ArgoCD to report Healthy. Locally there is no Git/ArgoCD in the loop: the same
-contract is met by applying a Deployment + Service directly with kubectl.
+The real tool commits the rendered LLMInferenceService to the env's GitOps path (its
+own cluster), opens a PR and waits for Argo CD to report it rolled out. Locally the
+"clusters" are namespaces of one minikube, so the manifest is applied with kubectl.
 
 Contract (from argo/model-onboarding-workflow.yaml):
-  deploy    --env E --name SLUG --model-id ID --image IMG@sha256 --weights-uri s3://...
-            --vllm-config JSON --wait-healthy --timeout 45m --startup-timeout SECONDS
-  remove    --env E --name SLUG --model-id ID --remove --if-exists [--wait-healthy --timeout]
-  rollback  --env E --name SLUG --rollback [--wait-healthy --timeout] [--startup-timeout]
+  deploy    --env E --name SLUG --manifest FILE --wait-healthy --timeout 45m
+  remove    --env E --name SLUG --remove --if-exists [--wait-healthy --timeout]
+  rollback  --env E --name SLUG --rollback [--wait-healthy --timeout]
 
---startup-timeout sizes the vLLM startup probe (one weights load + compile): a
-fixed probe kills a large model mid-load and the pod restarts forever.
+"Rolled out" never means the LLMInferenceService Ready condition (with maxUnavailable 1
+it is True while 0 pods are ready, see render_llmisvc.py): every workload pod must run
+the manifest's spec hash and be Ready.
 
-Result: Service SLUG in namespace model-E, port 80, serving the OpenAI API with
-served-model-name = model-id, API key from Secret E-model-key.
+Rollback: the previous release's manifest is kept in ConfigMap <name>-previous-release
+(the local equivalent of the previous commit); no previous release = remove.
 
-Single-GPU node: deploying prod first removes the HPRD candidate of the same
-model (LOCAL_SINGLE_GPU=1), since both cannot hold the one GPU at once.
+Single-GPU node (LOCAL_SINGLE_GPU=1): deploying prod first removes the HPRD candidate
+and the tuning trial of the same model, since they cannot hold the one GPU together.
 """
 import argparse
 import json
 import os
 import subprocess
 import sys
+import time
+from pathlib import Path
 
-# best_config keys that are metadata, not vLLM flags (README: "忽略 traffic_profile / slo")
-IGNORED = {"model_id", "traffic_profile", "max_concurrency", "slo", "metrics"}
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_llmisvc as rl  # noqa: E402  (copied next to this file in the image)
+
+KIND = "llminferenceservice"
 
 
-def kubectl(*args, input=None, check=True):
+def kubectl(*args, input=None, check=True, capture=False):
     print("+ kubectl", " ".join(args), flush=True)
-    return subprocess.run(["kubectl", *args], input=input, text=True, check=check)
+    return subprocess.run(["kubectl", *args], input=input, text=True, check=check,
+                          capture_output=capture)
 
 
-def seconds(t: str) -> str:
-    return t if t[-1] in "smh" else f"{t}s"
+def seconds(t: str) -> int:
+    unit = {"s": 1, "m": 60, "h": 3600}
+    return int(t[:-1]) * unit[t[-1]] if t[-1] in unit else int(t)
 
 
-def vllm_args(cfg: dict, model_id: str) -> list:
-    args = ["/models/weights", "--served-model-name", model_id, "--port", "8000"]
-    for k, v in cfg.items():
-        if k in IGNORED:
-            continue
-        if isinstance(v, bool):
-            args.append(f"--{k}" if v else f"--no-{k}")
-        else:
-            args += [f"--{k}", str(v)]
-    return args
+def exists(ns: str, name: str) -> bool:
+    return kubectl("-n", ns, "get", KIND, name, check=False, capture=True).returncode == 0
 
 
-def manifest(a, ns: str) -> str:
-    cfg = json.loads(a.vllm_config)
-    labels = {"app.kubernetes.io/name": a.name, "app.kubernetes.io/part-of": "model-onboarding"}
-    annotations = {"onboarding/model-id": a.model_id, "onboarding/weights-uri": a.weights_uri}
-    deploy = {
-        "apiVersion": "apps/v1", "kind": "Deployment",
-        "metadata": {"name": a.name, "namespace": ns, "labels": labels},
-        "spec": {
-            "replicas": 1,
-            "revisionHistoryLimit": 5,
-            "strategy": {"type": "Recreate"},          # one GPU: no surge
-            "selector": {"matchLabels": {"app.kubernetes.io/name": a.name}},
-            "template": {
-                "metadata": {"labels": labels, "annotations": annotations},
-                "spec": {
-                    "initContainers": [{
-                        "name": "fetch-weights",
-                        "image": "registry.internal/tools/aws-cli:latest",
-                        "command": ["sh", "-c",
-                                    'aws --endpoint-url "$S3_ENDPOINT" s3 sync "$WEIGHTS_URI" /models/weights '
-                                    '--only-show-errors && cd /models/weights && sha256sum -c --quiet SHA256SUMS'],
-                        "env": [
-                            {"name": "S3_ENDPOINT", "value": "http://minio.internal:9000"},
-                            {"name": "WEIGHTS_URI", "value": a.weights_uri},
-                            {"name": "AWS_ACCESS_KEY_ID", "valueFrom": {"secretKeyRef": {"name": "s3-creds", "key": "access-key"}}},
-                            {"name": "AWS_SECRET_ACCESS_KEY", "valueFrom": {"secretKeyRef": {"name": "s3-creds", "key": "secret-key"}}},
-                        ],
-                        "volumeMounts": [{"name": "models", "mountPath": "/models"}],
-                    }],
-                    "containers": [{
-                        "name": "vllm",
-                        "image": a.image,
-                        "command": ["vllm", "serve"],
-                        "args": vllm_args(cfg, a.model_id),
-                        "env": [{"name": "VLLM_API_KEY",
-                                 "valueFrom": {"secretKeyRef": {"name": f"{a.env}-model-key", "key": "key"}}}],
-                        "ports": [{"containerPort": 8000, "name": "http"}],
-                        "readinessProbe": {"httpGet": {"path": "/health", "port": 8000},
-                                           "periodSeconds": 5, "failureThreshold": 3},
-                        "startupProbe": {"httpGet": {"path": "/health", "port": 8000},
-                                         "periodSeconds": 10,
-                                         "failureThreshold": max(1, -(-a.startup_timeout // 10))},
-                        "resources": {"limits": {"nvidia.com/gpu": str(cfg.get("tensor-parallel-size", 1))}},
-                        "volumeMounts": [{"name": "models", "mountPath": "/models"},
-                                         {"name": "shm", "mountPath": "/dev/shm"}],
-                    }],
-                    "volumes": [{"name": "models", "emptyDir": {}},
-                                {"name": "shm", "emptyDir": {"medium": "Memory", "sizeLimit": "2Gi"}}],
-                },
-            },
-        },
-    }
-    svc = {
-        "apiVersion": "v1", "kind": "Service",
-        "metadata": {"name": a.name, "namespace": ns, "labels": labels},
-        "spec": {"selector": {"app.kubernetes.io/name": a.name},
-                 "ports": [{"name": "http", "port": 80, "targetPort": 8000}]},
-    }
-    return json.dumps({"apiVersion": "v1", "kind": "List", "items": [deploy, svc]})
+def wait_rolled_out(ns: str, obj: dict, timeout: int):
+    name, want = obj["metadata"]["name"], rl.spec_hash(obj)
+    replicas = obj["spec"].get("replicas", 1)
+    deadline = time.time() + timeout
+    state = "pending"
+    while time.time() < deadline:
+        pods = json.loads(kubectl("-n", ns, "get", "pods", "-o", "json", "-l", rl.pod_selector(name),
+                                  capture=True).stdout)["items"]
+        state = rl.rollout_state(pods, want, replicas)
+        if state == "failed":
+            kubectl("-n", ns, "logs", "--tail=50", "-c", "main", "-l", rl.pod_selector(name), check=False)
+            sys.exit(f"{ns}/{name}: new pods failing (see logs above)")
+        if state == "ready":
+            print(f"{ns}/{name} rolled out (spec {want})", flush=True)
+            return
+        time.sleep(10)
+    sys.exit(f"{ns}/{name}: not rolled out after {timeout}s (last state: {state})")
 
 
-def remove(name: str, ns: str, timeout: str):
-    kubectl("-n", ns, "delete", "deployment,service", name, "--ignore-not-found", "--wait=true",
-            f"--timeout={seconds(timeout)}")
-    # wait for the pod (and its GPU) to be gone, not just the Deployment object
-    kubectl("-n", ns, "wait", "--for=delete", "pod", "-l", f"app.kubernetes.io/name={name}",
-            f"--timeout={seconds(timeout)}", check=False)
+def remove(ns: str, name: str, timeout: int):
+    kubectl("-n", ns, "delete", KIND, name, "--ignore-not-found", "--wait=true", f"--timeout={timeout}s")
+    # the GPU is free once the pods are gone, not when the object is
+    kubectl("-n", ns, "wait", "--for=delete", "pod", "-l", rl.pod_selector(name),
+            f"--timeout={timeout}s", check=False)
+
+
+def save_previous(ns: str, name: str):
+    cur = kubectl("-n", ns, "get", KIND, name, "-o", "json", check=False, capture=True)
+    if cur.returncode != 0:
+        return
+    o = json.loads(cur.stdout)
+    prev = {"apiVersion": o["apiVersion"], "kind": o["kind"],
+            "metadata": {k: o["metadata"][k] for k in ("name", "namespace", "labels", "annotations")
+                         if k in o["metadata"]},
+            "spec": o["spec"]}
+    ann = prev["metadata"].get("annotations", {})
+    ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+    # submit.sh scaled prod to 0 for the run (single GPU): keep the real replica count
+    scaled_from = ann.pop("onboarding.local/scaled-down-from", None)
+    if scaled_from is not None:
+        prev["spec"]["replicas"] = int(scaled_from)
+    cm = {"apiVersion": "v1", "kind": "ConfigMap",
+          "metadata": {"name": f"{name}-previous-release", "namespace": ns},
+          "data": {"manifest": json.dumps(prev)}}
+    kubectl("apply", "-f", "-", input=json.dumps(cm))
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--env", required=True, choices=["hprd", "prod"])
     p.add_argument("--name", required=True)
-    p.add_argument("--model-id")
-    p.add_argument("--image")
-    p.add_argument("--weights-uri")
-    p.add_argument("--vllm-config")
+    p.add_argument("--manifest")
     p.add_argument("--remove", action="store_true")
     p.add_argument("--if-exists", action="store_true")
     p.add_argument("--rollback", action="store_true")
     p.add_argument("--wait-healthy", action="store_true")
-    p.add_argument("--timeout", default="30m")
-    p.add_argument("--startup-timeout", type=int, default=900, help="seconds")
+    p.add_argument("--timeout", default="45m")
     a = p.parse_args()
-    ns = f"model-{a.env}"
+    ns, timeout = f"model-{a.env}", seconds(a.timeout)
 
     if a.remove:
-        exists = kubectl("-n", ns, "get", "deployment", a.name, check=False).returncode == 0
-        if not exists and not a.if_exists:
+        if not exists(ns, a.name) and not a.if_exists:
             sys.exit(f"{ns}/{a.name} does not exist")
-        remove(a.name, ns, a.timeout)
+        remove(ns, a.name, timeout)
         return
 
     if a.rollback:
-        undo = kubectl("-n", ns, "rollout", "undo", f"deployment/{a.name}", check=False)
-        if undo.returncode != 0:
-            # first release in this env: "previous release" = nothing deployed
-            print(f"no previous revision of {ns}/{a.name}: removing it", flush=True)
-            remove(a.name, ns, a.timeout)
+        prev = kubectl("-n", ns, "get", "configmap", f"{a.name}-previous-release",
+                       "-o", "jsonpath={.data.manifest}", check=False, capture=True)
+        if prev.returncode != 0 or not prev.stdout:
+            print(f"no previous release of {ns}/{a.name}: removing it", flush=True)
+            remove(ns, a.name, timeout)
             return
+        obj = json.loads(prev.stdout)
     else:
-        for req in ("model_id", "image", "weights_uri", "vllm_config"):
-            if not getattr(a, req):
-                sys.exit(f"--{req.replace('_', '-')} is required to deploy")
-        if "@sha256:" not in a.image:
-            sys.exit(f"refusing to deploy an image not pinned by digest: {a.image}")
+        if not a.manifest:
+            sys.exit("--manifest is required to deploy")
+        obj = json.loads(Path(a.manifest).read_text())
+        md = obj["metadata"]
+        if obj.get("kind") != "LLMInferenceService" or md["name"] != a.name or md["namespace"] != ns:
+            sys.exit(f"manifest is {obj.get('kind')} {md.get('namespace')}/{md.get('name')}, "
+                     f"expected LLMInferenceService {ns}/{a.name}")
+        image = obj["spec"]["template"]["containers"][0]["image"]
+        if "@sha256:" not in image:
+            sys.exit(f"refusing to deploy an image not pinned by digest: {image}")
         if a.env == "prod" and os.environ.get("LOCAL_SINGLE_GPU") == "1":
             print("single-GPU node: removing the HPRD candidate before deploying prod", flush=True)
-            remove(a.name, "model-hprd", a.timeout)
-        kubectl("apply", "-f", "-", input=manifest(a, ns))
+            remove("model-hprd", a.name, timeout)
+            remove("model-hprd", f"{a.name}-tune", timeout)
+        save_previous(ns, a.name)
 
+    kubectl("apply", "-f", "-", input=json.dumps(obj))
     if a.wait_healthy:
-        kubectl("-n", ns, "rollout", "status", f"deployment/{a.name}", f"--timeout={seconds(a.timeout)}")
+        wait_rolled_out(ns, obj, timeout)
 
 
 if __name__ == "__main__":

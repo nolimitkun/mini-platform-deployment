@@ -24,6 +24,11 @@
 | 8 | **q82lm** | 1.5B | **Succeeded** | 第 4 节修复的全流程验证：用审批 SA 审批、按 probe 平均的 ASR、LLM judge、成功通知 |
 | A | **67z72** | 1.5B | **Succeeded** | 减少冷启动（§5）：权重从内部存储复制、不重复上传；调优缓存未命中，参考评测在 tune pod 内完成 |
 | B | **j7rtk** | 1.5B | **Succeeded** | 参数与 Run A 完全相同：调优缓存命中，GPU 步骤跳过 |
+| C | 7b6zj | 1.5B | Failed | 第四轮（§6）：KServe + NAS 跑通到评测；推理网关返回 200 空 body，eval-intelligence 崩溃；exit handler 的 undeploy 参数过时 |
+| C2 | nqq8z | 1.5B | Failed | 修复后重跑：权重不再下载、无效组合不启动、exit handler 正常；eval-security PI ASR 45.6% 超本地上限 45%；probe-serving 在空载下误判通过 |
+| C3 | 27xgc | 1.5B | Failed（Gate 2 否决） | 操作失误：模板 apply 漏了 `-n`，跑的是旧模板（probe-serving 不带负载），Gate 2 以此为由否决 |
+| C4 | **rl4lp** | 1.5B | **Succeeded** | 网关修复后全流程到 prod：probe-serving 0/1650 无效（总并发 64），调优缓存命中，权重不下载，22 分钟 |
+| D | **jwzr9** | 1.5B | **Succeeded** | 参数相同、prod 已存在：缩容 → 重新部署覆盖 prod 并保存上一版本；probe 0/1661，22 分钟 |
 
 Run 6 的关键结果：
 
@@ -135,7 +140,87 @@ Run 6 的关键结果：
 - 单卡限制：HPRD 和调优都要用 prod 占着的 GPU，两次运行前都手动把 prod 缩到 0（经用户同意），deploy-prod 之后恢复。
 - 1.5B 模型上省下的绝对时间很少（约 8 分钟）。省时比例要在大模型上才有意义：一次启动几十分钟时，缓存命中省掉 (1 + n-trials) 次启动；未命中时也比原来少一次启动，还少一个 GPU pod。
 
-## 6. 落地清单对照
+## 6. 第四轮：多集群 + KServe LLMInferenceService + NAS（Run C–D，2026-10-09/10）
+
+环境：KServe v0.21.0（charts 取自 git tag，v0.21.0 没有发布同名 chart）、Envoy Gateway v1.8.1 + Envoy AI Gateway v1.1.0、GIE v1.5.0、llm-d-router v0.10.0、LWS v0.8.0、cert-manager v1.17.0（与 KServe 的 `kserve-deps.env` 一致）。HPRD / prod = `model-hprd` / `model-prod` + 各自的 Gateway；NAS = hostPath（rootless docker 里挂不了 NFS）。
+
+**spike 结论（先于改代码）**
+- `pvc://` 只读挂载到 `/mnt/models`（subPath），没有 storage-initializer 拷贝；serving pod 写入失败（Read-only file system）。
+- template 里的 env、startupProbe 时长会保留；startupProbe 只设时长，`httpGet` 和 HTTP/HTTPS 由 preset 按集群 TLS 设置给出。
+- preset 要求 runAsNonRoot，vllm-openai 镜像是 root：renderer 设 UID 2000。
+- 默认滚动更新会多起一个 pod，单卡（或 GPU 占满）时永远调度不上：renderer 设 `maxSurge 0 / maxUnavailable 1`。副作用：0 个 pod 就绪时 LLMISVC 也显示 Ready，所以就绪改为看 pod 上的 spec 哈希。
+- runai_streamer 在 hostPath 上可用（338 个分片 4.3 s）；编译缓存 PVC 跨 pod 复用（第二个 pod torch.compile 0.48 s）。
+- Gateway 路由 `<gw>/<ns>/<name>/v1/...`；prod Gateway 对 HPRD 路由返回 404（隔离）；CPU pod 里能跑 `vllm bench serve`。
+- 多机（DP worker、PP worker）的渲染结果通过 KServe webhook 的 server dry-run。
+
+**跑通的部分**
+- 权重：Run C 从 HF 下载到 NAS staging → 扫描 → `mv -T` 原子发布（目录和文件只读）；Run C2 已发布，不再下载，只重新算 checksum。
+- 调优：工具集群的 CPU pod 用只限 HPRD namespace 的 kubeconfig 滚动更新 `<slug>-tune`，经 HPRD Gateway bench 和跑参考评测，结束时删除；最优配置与 Run 6/A 一致（约 5180 tok/s）。
+- HPRD 部署：gitops-promote 按 pod 的 spec 哈希判断上线；exit handler（C2）正常下线 HPRD、删除 trial、清理 staging。
+
+**发现并修复的问题**
+| # | 问题 | 处理 |
+|---|---|---|
+| 1 | 旧本地后端只在布尔参数为 True 时传参：`enable-chunked-prefill=false` 从未真正测过；KServe 后端传 `--no-...` 后，chunked prefill 关闭且 `max-num-batched-tokens < max-model-len` 的组合 vLLM 直接拒绝启动 | 两个后端统一用 renderer 的参数生成；这类组合在启动前判为 `invalid_config`，不浪费一次冷启动（C2：5 次启动省为 3 次） |
+| 2 | trial 的 server 日志随 tune pod 一起被回收，看不到失败原因 | 每次启动的日志（含崩溃容器的 `--previous`）和 bench 结果打包为缓存条目里的 `runs.tgz` |
+| 3 | `gitops-undeploy` 还在传已删除的 `--model-id`，argparse 退出，exit handler 释放不了 HPRD 的 GPU | 去掉；加测试：模板里所有 gitops-promote 调用只能用约定的参数 |
+| 4 | prepare 把 Argo 占位符写在 f-string 里（`{{` 在 f-string 中是转义） | 先赋给普通字符串 |
+
+**发现的 serving 路径缺陷（未修复，需要平台处理）**
+- 经推理网关（Envoy Gateway + llm-d EPP，请求/响应 body 都走 EPP 的 ext_proc `FULL_DUPLEX_STREAMED`），同一个实例：
+
+| 总并发 | 结果 |
+|---|---|
+| 1（顺序） | 40/40 正常 |
+| 24 | 568/568 正常 |
+| 48 | 3 个 **HTTP 200 空 body**（0.3%） |
+| 80 | 548 个 **HTTP 500**（40%），3 ms 返回、不到 vLLM：`ext_proc_error_gRPC_error_14 ... reset_reason: overflow`（Envoy 到 EPP 的 ext_proc 流溢出） |
+
+- 直连 vLLM 的 Service：200/200 正常。画像的生产并发是 64，问题就在这个范围内。
+- 调优 bench（并发 64、长输出）没有暴露，lm-eval / garak 自带重试也把空 body 吃掉了；只有 domain eval（不重试）在 Run C 里因为空 body 崩溃。
+
+**根因（已定位并验证）：Envoy AI Gateway v1.1.0 的 bug**
+- Envoy 计数：EPP cluster 的 `upstream_rq_active_overflow` +800（`max_requests` 熔断，上限 1024）；1138 个 HTTP 请求产生了 11808 个到 EPP 的 ext_proc 流，每个请求约 10 个（应为 1 个）。
+- listener 的 HTTP filter 链里，同一个 InferencePool 的 endpoint-picker ext_proc filter 有 **16 份同名副本**，全部启用。KServe 生成的 HTTPRoute 里有 16 个 match 指向这个 pool（4 个路径规则 + 8 个 model-routing header 规则 + 4 个 publisher 路径）。
+- 代码：AI Gateway 扩展服务器 `internal/extensionserver/post_translate_modify.go`：`listenerToInferencePools` 按路由 match 追加 pool（同一个 pool 进去 16 次）；`patchListenerWithInferencePoolFilters` 只在已有的 filter 链里查重，不查本轮循环里刚生成的 `poolFilters`，于是加了 16 个。
+- 两个现象都由此解释：每个请求 16 个 EPP 流，1024 / 16 = **64 个并发请求**就溢出（实测阈值在 48 和 80 之间）；16 个串联的 FULL_DUPLEX 处理器都流式改写响应 body，偶尔交回空 body。
+- 上游已修复：[envoyproxy/ai-gateway#2595](https://github.com/envoyproxy/ai-gateway/pull/2595)（2026-10-08 合并），**还没有发布**（v1.2.0 是 10-07 发的，不含这个修复）。
+- 验证：v1.1.0 + 只 cherry-pick 这一个 commit，本地编译（扩展服务器单元测试通过），换掉 controller 镜像后：
+
+| 总并发 | 修复前 | 修复后 |
+|---|---|---|
+| 64 | —（48 时 0.3% 空 body） | 0 / 3985 无效，0 / 1047 无效 |
+| 80 | 40% HTTP 500 + 空 body | 0 / 1289 无效 |
+
+  修复后每个请求正好 1 个 EPP 流，没有溢出。
+
+**当前环境状态**：集群里的 ai-gateway-controller 已换成 `registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595`（`helm upgrade aieg --set controller.image...`），但 `local/infra/kserve/install.sh` 还没改，重装会回到有 bug 的 v1.1.0。prod：`model-prod` 运行着 Run D 部署的 1.5B LLMISVC（占用 GPU）；HPRD 为空。
+
+**网关修复后的全流程（Run C4 / D，2026-10-10）**
+
+| 步骤 | C4 | D |
+|---|---|---|
+| download-model（已发布，只重算 checksum） | 4 s | 4 s |
+| tune（缓存命中，跳过） | 9 s（tune-cache） | 9 s |
+| deploy-hprd（LLMISVC 上线，按 spec 哈希判断） | 2 m 23 s | 2 m 22 s |
+| probe-serving（1000 探测 + 后台负载，总并发 64） | 0 / 1650 无效 | 0 / 1661 无效 |
+| eval-security PI ASR（本地上限 0.45） | 0.443 | 0.434 |
+| deploy-prod | 3 m 03 s | 2 m 44 s |
+| 全流程 | 22 m 25 s | 22 m 21 s |
+
+- C4 → prod 首次部署；D 在 prod 已存在时覆盖部署：`submit.sh` 先把 prod 缩到 0 让出 GPU，deploy-prod 渲染的清单 `replicas: 1` 恢复服务，并把被替换的版本存进 `<name>-previous-release`。
+- 发现的问题（本地脚本，已修复）：保存的"上一版本"是缩容后的 `replicas: 0`，回滚会把 prod 回到 0 个 pod。`submit.sh` 现在把原副本数记在注解 `onboarding.local/scaled-down-from` 上，gitops-promote 保存上一版本时还原它。真实 GitOps 回滚到上一个 commit，不受影响。集群里 D 已经保存的那份 ConfigMap 仍是 `replicas: 0`（修正它的操作被权限拦下，待用户处理）；回滚路径本身尚未实测。
+- 操作失误（C3）：重新 apply 模板时漏了 `-n model-onboarding`，新模板进了 `default`，C3 用的是旧模板；Gate 2 否决并注明原因，`default` 里误建的 11 个对象已删除。
+
+**为此加的度量**：`probe-serving`（`scripts/serving_probe.py`）
+- 经 HPRD Gateway、不重试，逐个分类响应（ok / empty / bad_json / http_xxx / error），无效比例 > `max-invalid-rate`（0.1%）判失败；是模型页的必需项，bench 之前跑。
+- 第一版在空载实例上跑（C2：0/500，误判通过）；空载时缺陷不出现。现在自带负载：按画像 prompts 回放，总并发 = `tune-max-concurrency`（只测生产并发，不超出）。
+- domain eval 的客户端把空 / 非 JSON 响应当传输错误，有限重试并计数（`transport_retries`），不再崩溃。
+
+**其他**
+- C2 的 eval-security：prompt_injection ASR 45.6%，超过本地上限 45%（基线 43.7%）。这次最优配置是 vLLM 默认值（与 trial 2 吞吐基本持平），属于上限附近的波动，与 KServe 无关。
+
+## 7. 落地清单对照
 
 | 清单项 | 本次状态 |
 |---|---|
@@ -150,7 +235,7 @@ Run 6 的关键结果：
 | `get_supported_archs()` | ✔ vLLM 0.31.0 可用 |
 | 流量画像、领域评测集、judge | ◐ ShareGPT 和 20 道合成题；judge 改为本地 CPU 上的 7B 模型（之前是 stub） |
 
-## 7. 复现
+## 8. 复现
 
 ```bash
 local/scripts/platform-gpu.sh free        # 暂停 Argo CD 自动同步，把平台的 vLLM 缩到 0

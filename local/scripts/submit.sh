@@ -5,6 +5,18 @@ set -euo pipefail
 REPO="${HF_REPO:-Qwen/Qwen2.5-0.5B-Instruct}"
 REV="${HF_REVISION:-$(curl -fsS "https://huggingface.co/api/models/$REPO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')}"
 VLLM="${VLLM_VERSION:-v0.31.0}"
+# One GPU: tuning trials and the HPRD candidate need the GPU the prod release holds.
+# deploy-prod brings prod back (the rendered manifest has replicas: 1); a run that stops
+# earlier leaves prod at 0 until the next successful run or a manual scale.
+# The original count is kept in an annotation: gitops-promote saves the release being
+# replaced for rollback, and must not save this temporary 0.
+for svc in $(kubectl -n model-prod get llminferenceservice -o name 2>/dev/null); do
+  replicas="$(kubectl -n model-prod get "$svc" -o jsonpath='{.spec.replicas}')"
+  [[ "$replicas" == 0 ]] && continue
+  echo "single GPU: scaling $svc to 0 for this run (was ${replicas:-1})"
+  kubectl -n model-prod annotate "$svc" --overwrite "onboarding.local/scaled-down-from=${replicas:-1}"
+  kubectl -n model-prod patch "$svc" --type merge -p '{"spec":{"replicas":0}}'
+done
 argo submit -n model-onboarding --from workflowtemplate/model-onboarding \
   -p hf-repo="$REPO" -p hf-revision="$REV" -p vllm-version="$VLLM" \
   -p gpu-profile=rtx5090x1 -p traffic-profile=rag \

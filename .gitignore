@@ -10,3 +10,4 @@ local/build/
 # - copied into the image build contexts by setup.sh
 local/images/*/ca.crt
 local/images/gitops-cli/gitops-promote
+local/images/gitops-cli/render_llmisvc.py

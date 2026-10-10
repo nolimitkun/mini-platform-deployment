@@ -1,6 +1,14 @@
 #!/usr/bin/env python3
 """
-vLLM config tuner — runs inside ONE GPU pod (Argo step "tune").
+vLLM config tuner (Argo step "tune").
+
+Backends:
+  --backend llmisvc (pipeline): runs as a CPU pod in the tools cluster. Each start is a
+      rollout of ONE trial LLMInferenceService (<slug>-tune) in the HPRD cluster, through
+      a kubeconfig scoped to the HPRD trial namespace, rendered by render_llmisvc.py: the
+      exact serving path (KServe, gateway, scheduler, NAS weights) the release will use.
+      Bench and reference eval go through the HPRD gateway. The object is deleted at the end.
+  --backend local: `vllm serve` subprocesses in this pod (needs a GPU; local experiments).
 
 Each vLLM start is a full weights load + compile + CUDA graph capture: for a
 TB-class model that is the dominant cost of the whole pipeline, so starts are
@@ -13,11 +21,12 @@ Reference pass (with --reference-handoff), on vLLM DEFAULT settings:
   3. then bench it like a trial: the defaults are a candidate too
 
 Each Optuna trial:
-  1. start `vllm serve` with candidate params (weights from local PVC cache)
-  2. wait for /health
+  1. start the server with candidate params
+  2. wait until it is up (llmisvc: every workload pod on the new spec and Ready, and
+     /v1/models answering through the gateway)
   3. run `vllm bench serve` against it
   4. score = output throughput at --max-concurrency, constrained by p99 TTFT / ITL SLO
-  5. kill server, next trial
+  5. stop (local) / roll out the next trial (llmisvc), next trial
 --seed-config enqueues known-good configs first (e.g. the previous prod
 best_config.json): with a good seed a handful of trials is enough.
 --n-trials 0 = reference pass only (keep the defaults).
@@ -47,6 +56,9 @@ import time
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_llmisvc  # noqa: E402  (same ConfigMap as this script)
+
 PORT = 8000
 
 
@@ -62,6 +74,16 @@ SPACE = {
 
 def suggest_params(trial) -> dict:
     return {k: trial.suggest_categorical(k, v) for k, v in SPACE.items()}
+
+
+def invalid_reason(params: dict, max_model_len: int):
+    """Combinations vLLM refuses at startup: rejected before spending a cold start
+    (tens of minutes for a TB-class model) on a server that cannot come up."""
+    if (params.get("enable-chunked-prefill") is False
+            and params.get("max-num-batched-tokens", max_model_len) < max_model_len):
+        return (f"chunked prefill off needs max-num-batched-tokens >= max-model-len "
+                f"({params['max-num-batched-tokens']} < {max_model_len})")
+    return None
 
 
 def seed_params(seed) -> list:
@@ -89,7 +111,83 @@ def seed_params(seed) -> list:
 
 
 # ---------- server lifecycle ----------
-def start_server(args, params: dict, log_path: Path) -> subprocess.Popen:
+def kubectl(*a, input=None) -> str:
+    return subprocess.run(["kubectl", *a], input=input, text=True, check=True,
+                          capture_output=True).stdout
+
+
+class LlmisvcServer:
+    """One trial = one rollout of the trial LLMInferenceService in the HPRD cluster."""
+
+    def __init__(self, args, params: dict, log_path: Path):
+        self.args, self.log_path = args, log_path
+        self.name, self.ns = args.llmisvc_name, args.llmisvc_namespace
+        obj = render_llmisvc.render(
+            model_id=args.model_id, name=self.name, namespace=self.ns, image=args.image,
+            weights_uri=args.weights_uri,
+            vllm_config={"max-model-len": args.max_model_len, **params},
+            parallelism=json.loads(args.parallelism), startup_timeout=args.startup_timeout,
+            load_format=args.load_format, compile_cache_pvc=args.compile_cache_pvc,
+            gateway_ref=args.gateway_ref, api_key_secret=args.api_key_secret,
+            trial=log_path.parent.name, labels={"onboarding/role": "tune"})
+        self.hash = render_llmisvc.spec_hash(obj)
+        self.base_url = render_llmisvc.served_url(args.gateway_url, self.ns, self.name)
+        self.failed = False
+        kubectl("apply", "-f", "-", input=json.dumps(obj))
+
+    def poll(self):
+        return 1 if self.failed else None
+
+    def _api_ok(self) -> bool:
+        req = urllib.request.Request(f"{self.base_url}/v1/models", headers={
+            "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY', '')}"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                ids = [m["id"] for m in json.load(r).get("data", [])]
+                return self.args.model_id in ids
+        except Exception:
+            return False
+
+    def wait_healthy(self, timeout: int) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            pods = json.loads(kubectl("-n", self.ns, "get", "pods", "-o", "json",
+                                      "-l", render_llmisvc.pod_selector(self.name)))["items"]
+            state = render_llmisvc.rollout_state(pods, self.hash, 1)
+            if state == "failed":
+                self.failed = True
+                return False
+            if state == "ready" and self._api_ok():
+                return True
+            time.sleep(10)
+        return False
+
+    def stop(self):
+        # trials replace each other by rollout: keep this trial's server log now (it is
+        # exported with the tuning results); a crash-looping container's last attempt too
+        sel = render_llmisvc.pod_selector(self.name)
+        parts = []
+        for extra in ([], ["--previous"]):
+            try:
+                parts.append(kubectl("-n", self.ns, "logs", "--tail=2000", "-c", "main", "-l", sel, *extra))
+            except subprocess.CalledProcessError as e:
+                if not extra:
+                    parts.append(f"could not read logs: {e.stderr}")
+        self.log_path.write_text("\n--- previous container ---\n".join(p for p in parts if p))
+
+
+
+def delete_llmisvc(ns: str, name: str):
+    subprocess.run(["kubectl", "-n", ns, "delete", "llminferenceservice", name,
+                    "--ignore-not-found", "--wait=false"], check=False)
+
+
+def start_server(args, params: dict, log_path: Path):
+    if args.backend == "llmisvc":
+        srv = LlmisvcServer(args, params, log_path)
+        args.base_url = srv.base_url
+        return srv
+    args.base_url = f"http://localhost:{PORT}"
     cmd = [
         "vllm", "serve", args.model_path,
         "--served-model-name", args.model_id,
@@ -97,17 +195,16 @@ def start_server(args, params: dict, log_path: Path) -> subprocess.Popen:
         "--tensor-parallel-size", str(args.tp),
         "--max-model-len", str(args.max_model_len),
     ]
-    for k, v in params.items():
-        if isinstance(v, bool):
-            if v:
-                cmd.append(f"--{k}")
-        else:
-            cmd += [f"--{k}", str(v)]
+    # same flag semantics as the releases: False = --no-<flag> (dropping it kept the
+    # vLLM default, so "chunked prefill off" was never actually tried)
+    cmd += render_llmisvc.vllm_flags(params)
     log = open(log_path, "w")
     return subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def wait_healthy(proc: subprocess.Popen, timeout: int) -> bool:
+def wait_healthy(proc, timeout: int) -> bool:
+    if isinstance(proc, LlmisvcServer):
+        return proc.wait_healthy(timeout)
     deadline = time.time() + timeout
     while time.time() < deadline:
         if proc.poll() is not None:  # crashed (OOM, bad combo...)
@@ -122,7 +219,10 @@ def wait_healthy(proc: subprocess.Popen, timeout: int) -> bool:
     return False
 
 
-def stop_server(proc: subprocess.Popen):
+def stop_server(proc):
+    if isinstance(proc, LlmisvcServer):
+        proc.stop()
+        return
     if proc.poll() is None:
         os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
         try:
@@ -139,7 +239,7 @@ def run_bench(args, result_file: Path) -> dict:
         "--backend", "vllm",
         "--model", args.model_id,
         "--tokenizer", args.model_path,
-        "--port", str(PORT),
+        "--base-url", args.base_url,      # OPENAI_API_KEY from the env (llmisvc: HPRD key)
         "--num-prompts", str(args.num_prompts),
         "--request-rate", str(args.request_rate),
         # Fixed concurrency = the expected production load. With an unbounded burst
@@ -205,6 +305,7 @@ def reference_pass(args, out_dir: Path) -> dict:
                      f"(see {tdir / 'server.log'})")
         rec["startup_s"] = round(time.time() - t0)
         (hand / "model").write_text(args.model_id)
+        (hand / "url").write_text(args.base_url)          # sidecar: <url>/v1/chat/completions
         (hand / "ready").touch()
         state = wait_handoff(hand, proc, args.reference_timeout)
         if state != "done":
@@ -232,6 +333,10 @@ def make_objective(args, out_dir: Path):
         tdir = out_dir / f"trial_{trial.number:03d}"
         tdir.mkdir(parents=True, exist_ok=True)
         trial.set_user_attr("params", params)
+        reason = invalid_reason(params, args.max_model_len)
+        if reason:
+            trial.set_user_attr("status", f"invalid_config: {reason}")
+            return 0.0
 
         t0 = time.time()
         proc = start_server(args, params, tdir / "server.log")
@@ -258,7 +363,20 @@ def make_objective(args, out_dir: Path):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model-id", required=True)
-    p.add_argument("--model-path", required=True, help="local path (PVC cache)")
+    p.add_argument("--model-path", required=True,
+                   help="weights dir: served by the local backend, tokenizer for the bench")
+    p.add_argument("--backend", choices=["local", "llmisvc"], default="local")
+    # --- llmisvc backend: the trial LLMInferenceService in the HPRD cluster ---
+    p.add_argument("--image", help="runtime image@sha256")
+    p.add_argument("--weights-uri", help="pvc://<serving claim>/models/<slug>/<rev>")
+    p.add_argument("--parallelism", default='{"tensor": 1}')
+    p.add_argument("--llmisvc-name")
+    p.add_argument("--llmisvc-namespace")
+    p.add_argument("--gateway-url", help="HPRD gateway base URL")
+    p.add_argument("--gateway-ref", default="", help="namespace/name of the HPRD Gateway")
+    p.add_argument("--api-key-secret", default="", help="Secret (in the HPRD namespace) with the API key")
+    p.add_argument("--load-format", default="runai_streamer")
+    p.add_argument("--compile-cache-pvc", default="vllm-compile-cache")
     p.add_argument("--tp", type=int, default=1, help="fixed per hardware profile")
     p.add_argument("--max-model-len", type=int, default=8192)
     p.add_argument("--dataset-path", default=None, help="traffic profile prompts (jsonl)")
@@ -289,8 +407,22 @@ def main():
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    trials = [reference_pass(args, out_dir)] if args.reference_handoff else []
+    if args.backend == "llmisvc":
+        missing = [k for k in ("image", "weights_uri", "llmisvc_name", "llmisvc_namespace", "gateway_url")
+                   if not getattr(args, k)]
+        if missing:
+            p.error(f"--backend llmisvc needs {', '.join('--' + m.replace('_', '-') for m in missing)}")
+        args.tp = json.loads(args.parallelism).get("tensor", 1)
+    try:
+        trials = run_study(args, out_dir)
+    finally:
+        if args.backend == "llmisvc":    # frees the HPRD GPUs whatever happened
+            delete_llmisvc(args.llmisvc_namespace, args.llmisvc_name)
+    finalize(args, out_dir, trials)
 
+
+def run_study(args, out_dir: Path) -> list:
+    trials = [reference_pass(args, out_dir)] if args.reference_handoff else []
     if args.n_trials > 0:
         import optuna   # not needed for a reference-only run
         study = optuna.create_study(
@@ -304,6 +436,10 @@ def main():
             study.enqueue_trial(params, skip_if_exists=True)
         study.optimize(make_objective(args, out_dir), n_trials=args.n_trials)
         trials += [{"number": t.number, "value": t.value, **t.user_attrs} for t in study.trials]
+    return trials
+
+
+def finalize(args, out_dir: Path, trials: list):
     (out_dir / "trials.json").write_text(json.dumps(trials, indent=2))
 
     # A trial scores 0 both when the config misses the SLO and when the bench
@@ -324,6 +460,7 @@ def main():
     best = {
         "model_id": args.model_id,
         "tensor-parallel-size": args.tp,
+        "parallelism": json.loads(args.parallelism) if args.backend == "llmisvc" else {"tensor": args.tp},
         "max-model-len": args.max_model_len,
         "traffic_profile": args.profile_name,
         "max_concurrency": args.max_concurrency,

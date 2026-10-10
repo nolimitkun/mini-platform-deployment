@@ -1,0 +1,106 @@
+# Simulated NAS: one node directory shared by the three "clusters".
+#   tools cluster (model-onboarding): read-write  -> download, scan, publish (atomic rename)
+#   HPRD / prod clusters:             read-only   -> LLMInferenceService model.uri pvc://model-weights/...
+# hostPath because NFS cannot be mounted from rootless docker (no NFS mounts in a user
+# namespace): this checks mount modes and permissions, not NAS throughput.
+# Real clusters: one NFS PV per cluster pointing at the same export, ROX on serving side.
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: onboarding-weights-rw}
+spec:
+  capacity: {storage: 200Gi}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: model-onboarding, name: model-weights-rw}
+  hostPath: {path: /data/onboarding/weights, type: DirectoryOrCreate}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: model-weights-rw, namespace: model-onboarding}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: onboarding-weights-rw
+  resources: {requests: {storage: 200Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: onboarding-weights-ro-hprd}
+spec:
+  capacity: {storage: 200Gi}
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: model-hprd, name: model-weights}
+  hostPath: {path: /data/onboarding/weights, type: Directory}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: model-weights, namespace: model-hprd}
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: ""
+  volumeName: onboarding-weights-ro-hprd
+  resources: {requests: {storage: 200Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: onboarding-weights-ro-prod}
+spec:
+  capacity: {storage: 200Gi}
+  accessModes: [ReadOnlyMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: model-prod, name: model-weights}
+  hostPath: {path: /data/onboarding/weights, type: Directory}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: model-weights, namespace: model-prod}
+spec:
+  accessModes: [ReadOnlyMany]
+  storageClassName: ""
+  volumeName: onboarding-weights-ro-prod
+  resources: {requests: {storage: 200Gi}}
+---
+# torch.compile / CUDA graph cache, one per serving cluster, shared by every start there
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: vllm-compile-cache-hprd}
+spec:
+  capacity: {storage: 20Gi}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: model-hprd, name: vllm-compile-cache}
+  hostPath: {path: /data/onboarding/vllm-cache-hprd, type: DirectoryOrCreate}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: vllm-compile-cache, namespace: model-hprd}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: vllm-compile-cache-hprd
+  resources: {requests: {storage: 20Gi}}
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: vllm-compile-cache-prod}
+spec:
+  capacity: {storage: 20Gi}
+  accessModes: [ReadWriteMany]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef: {namespace: model-prod, name: vllm-compile-cache}
+  hostPath: {path: /data/onboarding/vllm-cache-prod, type: DirectoryOrCreate}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: vllm-compile-cache, namespace: model-prod}
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: ""
+  volumeName: vllm-compile-cache-prod
+  resources: {requests: {storage: 20Gi}}

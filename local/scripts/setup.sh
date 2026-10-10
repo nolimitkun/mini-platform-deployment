@@ -53,6 +53,30 @@ kubectl apply -k "$LOCAL/infra/model-registry-ui"
 # approval sensor identity + admission policy on approval-* records; read-only Argo UI
 kubectl apply -f "$LOCAL/infra/approval-rbac.yaml" -f "$LOCAL/infra/argo-server-readonly.yaml"
 
+# ------------------------------------------------------------------ 2b. serving stack + NAS
+log "KServe LLMInferenceService stack (gateways gw-hprd / gw-prod)"
+"$LOCAL/infra/kserve/install.sh"
+log "Simulated NAS (hostPath) + compile caches"
+minikube -p "$PROFILE" ssh -- "sudo mkdir -p /data/onboarding/weights /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod && sudo chmod 0777 /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod"
+kubectl apply -f "$LOCAL/infra/weights-storage.yaml"
+log "Tuning credentials: kubeconfig of onboarding-tuner (HPRD namespace only)"
+for i in $(seq 1 30); do
+  TOKEN="$(kubectl -n model-hprd get secret onboarding-tuner-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d)"
+  [[ -n "$TOKEN" ]] && break; sleep 2
+done
+[[ -n "$TOKEN" ]] || { echo "onboarding-tuner token not issued" >&2; exit 1; }
+KCA="$(kubectl -n model-hprd get secret onboarding-tuner-token -o jsonpath='{.data.ca\.crt}')"
+cat > "$BUILD/hprd-tune-kubeconfig" <<EOF
+apiVersion: v1
+kind: Config
+clusters: [{name: hprd, cluster: {server: "https://kubernetes.default.svc", certificate-authority-data: "$KCA"}}]
+users: [{name: onboarding-tuner, user: {token: "$TOKEN"}}]
+contexts: [{name: hprd, context: {cluster: hprd, user: onboarding-tuner, namespace: model-hprd}}]
+current-context: hprd
+EOF
+kubectl -n "$WF_NS" create secret generic hprd-tune-kubeconfig --from-file=config="$BUILD/hprd-tune-kubeconfig" \
+  --dry-run=client -o yaml | kubectl apply -f -
+
 # ------------------------------------------------------------------ 3. DNS for *.internal
 log "CoreDNS rewrites for *.internal"
 declare -A REWRITES=(
@@ -88,7 +112,7 @@ minikube -p "$PROFILE" ssh -- "sudo mkdir -p /etc/docker/certs.d/registry.intern
 if ! $SKIP_IMAGES; then
   log "Tool images -> registry.internal/tools"
   eval "$(minikube -p "$PROFILE" docker-env)"
-  cp "$LOCAL/gitops-promote/gitops-promote" "$LOCAL/images/gitops-cli/"
+  cp "$LOCAL/gitops-promote/gitops-promote" "$ROOT/scripts/render_llmisvc.py" "$LOCAL/images/gitops-cli/"
   for d in skopeo trivy model-page-publisher; do cp "$CA/ca.crt" "$LOCAL/images/$d/"; done
   declare -A TAGS=([garak]=0.17.0 [lm-eval]=0.4.x [python]=3.12)
   for d in "$LOCAL"/images/*/; do

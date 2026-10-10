@@ -1,7 +1,10 @@
 # Namespaces + RBAC for the workflow service account.
 # The base template runs every step as SA model-onboarding, including gitops-promote,
-# so locally that SA also gets Deployment/Service rights in the two serving namespaces
-# (in a real setup the GitOps CLI would only need Git credentials).
+# so locally that SA also gets LLMInferenceService rights in the two serving namespaces
+# (in a real setup the GitOps CLI only needs Git credentials; Argo CD in each cluster
+# applies). Tuning trials use a separate identity, onboarding-tuner, confined to the
+# HPRD namespace: its kubeconfig (Secret hprd-tune-kubeconfig, made by setup.sh) is the
+# local stand-in for credentials to a remote HPRD cluster.
 apiVersion: v1
 kind: Namespace
 metadata: {name: model-onboarding}
@@ -41,12 +44,15 @@ apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata: {name: model-onboarding-gitops}
 rules:
-  - apiGroups: [apps]
-    resources: [deployments, replicasets]
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceservices]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [""]
-    resources: [services, pods]
-    verbs: [get, list, watch, create, update, patch, delete]
+    resources: [configmaps]             # <name>-previous-release (rollback)
+    verbs: [get, create, update, patch]
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -59,3 +65,33 @@ kind: RoleBinding
 metadata: {name: model-onboarding-gitops, namespace: model-prod}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: model-onboarding-gitops}
 subjects: [{kind: ServiceAccount, name: model-onboarding, namespace: model-onboarding}]
+---
+# Tuning trials: one LLMInferenceService <slug>-tune, HPRD namespace only.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: onboarding-tuner, namespace: model-hprd}
+---
+apiVersion: v1
+kind: Secret
+type: kubernetes.io/service-account-token
+metadata:
+  name: onboarding-tuner-token
+  namespace: model-hprd
+  annotations: {kubernetes.io/service-account.name: onboarding-tuner}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: onboarding-tuner, namespace: model-hprd}
+rules:
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceservices]
+    verbs: [get, list, watch, create, update, patch, delete]
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: onboarding-tuner, namespace: model-hprd}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: onboarding-tuner}
+subjects: [{kind: ServiceAccount, name: onboarding-tuner, namespace: model-hprd}]
