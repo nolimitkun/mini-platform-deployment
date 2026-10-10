@@ -110,3 +110,58 @@ def test_full_tool_output_is_kept_as_evidence(tmp_path):
     assert arts[1]["uri"] == "s3://b/p/raw/wf/eval-security/nested/samples.jsonl"
     assert all(len(a["sha256"]) == 64 and a["bytes"] > 0 for a in arts)
     assert pmp.art_dir(str(tmp_path / "missing"), CTX, "x") == []   # failed step, no output
+
+
+def upstream(monkeypatch, files):
+    monkeypatch.setattr(pmp, "load", lambda p: files.get(p))
+    monkeypatch.setattr(pmp, "art", lambda *a: [])
+    return pmp.adapt_upstream(CTX)
+
+
+REF = {"source": "https://ci.vllm.ai", "target": {"device": "rtx5090", "gpus": 1, "precision": "bf16"},
+       "eval": {"exact_match": {}}, "perf": {"points": [], "reason": "no upstream run on rtx5090/tp1/bf16",
+                                             "available": ["b300/tp1/bf16"]}}
+
+
+def test_upstream_comparison_never_fails_the_page(monkeypatch):
+    assert upstream(monkeypatch, {})["verdict"] == "unavailable"           # API unreachable
+    acc = {"rows": [{"filter": "strict-match", "ours": 0.25, "upstream": 0.3154, "z": -3.6}],
+           "warnings": ["gsm8k 5-shot strict-match: 0.2500 vs upstream 0.3154"]}
+    e = upstream(monkeypatch, {"/in/upstream/reference.json": REF, "/in/upstream/accuracy.json": acc})
+    assert e["verdict"] == "warn" and e["metrics"]["gsm8k_5shot.strict-match.z"] == -3.6
+    assert any(f.startswith("WARN gsm8k") for f in e["findings"])
+    assert any("rtx5090/tp1/bf16" in f and "b300/tp1/bf16" in f for f in e["findings"])
+
+
+def test_upstream_reference_without_any_data(monkeypatch):
+    e = upstream(monkeypatch, {"/in/upstream/reference.json": {**REF, "eval": None}})
+    assert e["verdict"] == "no_reference" and e["metrics"] == {}
+
+
+def test_upstream_planned_but_not_measured_is_reported(monkeypatch):
+    e = upstream(monkeypatch, {"/in/upstream/reference.json": REF})        # eval-upstream crashed
+    assert "accuracy: eval-upstream produced no result" in e["findings"] and e["verdict"] == "incomplete"
+
+
+def test_recipe_diff_on_the_page(monkeypatch):
+    ref = {"status": "found", "url": "https://recipes.vllm.ai/moonshotai/Kimi-K3", "rendered_for": "mi355x",
+           "checks": ["recipe passes --trust-remote-code; allow-remote-code is false"],
+           "seed": {"max-num-seqs": 128}, "env": {"VLLM_ROCM_USE_AITER": "1"},
+           "flags": {"max-num-seqs": "128", "reasoning-parser": "kimi_k3", "tensor-parallel-size": "8"}}
+    best = {"max-num-seqs": 256, "metrics": {"tok_s": 1}, "model_id": "m"}
+    files = {"/in/upstream/recipe.json": ref, "/in/tune/best_config.json": best}
+    monkeypatch.setattr(pmp, "load", lambda p: files.get(p))
+    monkeypatch.setattr(pmp, "art", lambda *a: [])
+    e = pmp.adapt_recipe(CTX)
+    assert e["verdict"] == "warn"
+    assert e["metrics"] == {"max-num-seqs.recipe": 128, "max-num-seqs.ours": 256}
+    assert "recipe flag not applied: --reasoning-parser kimi_k3" in e["findings"]
+    assert "recipe env not applied: VLLM_ROCM_USE_AITER=1" in e["findings"]
+    assert not any("tensor-parallel-size" in f for f in e["findings"])
+
+
+def test_no_recipe_is_not_a_failure(monkeypatch):
+    monkeypatch.setattr(pmp, "load", lambda p: {"status": "not_found"} if "recipe" in p else None)
+    assert pmp.adapt_recipe(CTX)["verdict"] == "not_found"
+    monkeypatch.setattr(pmp, "load", lambda p: None)
+    assert pmp.adapt_recipe(CTX)["verdict"] == "unavailable"

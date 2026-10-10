@@ -13,6 +13,9 @@ Inputs (mounted by the Argo step under /in):
   /in/intelligence/             eval-intelligence: summary.json, scores, lm-eval per-sample
                                  logs, domain_samples.json (answers + judge verdicts)
   /in/perf/                     bench-perf: summary.json + full GuideLLM report
+  /in/upstream/                 upstream comparison (vLLM CI, informational): reference.json,
+                                 accuracy.json (eval-upstream), perf.json (bench-upstream);
+                                 recipe.json (recipe-reference, vLLM recipe vs what we deploy)
   (the eval/bench directories are copied whole into raw/ as evidence)
 
 Outputs:
@@ -40,6 +43,8 @@ import urllib.request
 from pathlib import Path
 
 import boto3
+
+import recipe_reference  # noqa: E402  (same ConfigMap: recipe flags vs deployed config)
 
 SCHEMA_VERSION = "1.0"
 
@@ -194,6 +199,74 @@ def adapt_summary(step, path, tool, metric_keys, ctx, evidence_dir=None):
                     baseline=s.get("baseline") or s.get("baseline_asr") or {},
                     artifacts=art_dir(evidence_dir, ctx, step) if evidence_dir
                     else art("summary", path, ctx, step))
+
+
+def adapt_upstream(ctx):
+    """vLLM CI comparison (upstream_reference.py). Informational: pass | warn |
+    incomplete | no_reference | unavailable, never a failing verdict (user decision)."""
+    ref = load("/in/upstream/reference.json")
+    if ref is None:
+        return envelope("upstream-reference", ctx, {"name": "ci.vllm.ai"}, "unavailable", {},
+                        findings=["upstream reference not fetched (vLLM CI API unreachable?)"])
+    acc, perf = load("/in/upstream/accuracy.json"), load("/in/upstream/perf.json")
+    metrics, findings = {}, []
+    for r in (acc or {}).get("rows", []):
+        k = f"gsm8k_5shot.{r['filter']}"
+        metrics.update({f"{k}.ours": r["ours"], f"{k}.upstream": r["upstream"], f"{k}.z": r["z"]})
+    for r in (perf or {}).get("rows", []):
+        for m, ratio in r["ratio"].items():
+            metrics[f"{r['point']}.{m}.ours"] = r["ours"].get(m)
+            metrics[f"{r['point']}.{m}.upstream_median"] = r["upstream"][m]["median"]
+            metrics[f"{r['point']}.{m}.ratio"] = ratio
+    for part, name, missing in ((acc, "accuracy", ref.get("eval") and "eval-upstream produced no result"),
+                                (perf, "perf", ref["perf"]["points"] and "bench-upstream produced no result")):
+        if part:
+            findings += [f"WARN {w}" for w in part.get("warnings", [])] + part.get("notes", [])
+            if part.get("note"):
+                findings.append(f"{name}: {part['note']}")
+        elif missing:
+            findings.append(f"{name}: {missing}")
+    if not ref.get("eval"):
+        findings.append("accuracy: no upstream gsm8k 5-shot result for this model")
+    if not ref["perf"]["points"]:
+        findings.append(f"perf: {ref['perf'].get('reason', 'no upstream data')}; upstream has "
+                        f"{', '.join(ref['perf'].get('available') or []) or 'nothing'}")
+    warned = any(f.startswith("WARN") for f in findings)
+    incomplete = any("produced no result" in f for f in findings)    # planned, not measured
+    verdict = "warn" if warned else "incomplete" if incomplete else ("pass" if metrics else "no_reference")
+    return envelope("upstream-reference", ctx, {"name": "ci.vllm.ai", "source": ref.get("source")},
+                    verdict, metrics, findings=findings,
+                    baseline={"target": ref.get("target"), "since": ref.get("since"),
+                              "eval_run": (acc or {}).get("upstream_run")},
+                    artifacts=art("reference", "/in/upstream/reference.json", ctx, "upstream-reference")
+                    + art("accuracy", "/in/upstream/accuracy.json", ctx, "upstream-reference")
+                    + art("perf", "/in/upstream/perf.json", ctx, "upstream-reference"))
+
+
+def adapt_recipe(ctx):
+    """vLLM recipe for this model / hardware vs what we deploy (informational).
+    Verdict: pass (no warning) | warn | not_found | unavailable."""
+    ref = load("/in/upstream/recipe.json")
+    if ref is None or ref.get("status") in ("unavailable", "not_found"):
+        status = (ref or {}).get("status", "unavailable")
+        why = (ref or {}).get("error") or ("no recipe for this model" if status == "not_found"
+                                           else "recipe not fetched")
+        return envelope("recipe", ctx, {"name": "recipes.vllm.ai"}, status, {}, findings=[why])
+    deployed = {k: v for k, v in (load("/in/tune/best_config.json") or {}).items()
+                if k not in ("metrics", "model_id", "parallelism")}
+    d = recipe_reference.diff(ref, deployed)
+    metrics = {f"{k}.recipe": v["recipe"] for k, v in d["tuned"].items()}
+    metrics.update({f"{k}.ours": v["ours"] for k, v in d["tuned"].items()})
+    findings = [f"WARN {c}" for c in ref.get("checks", [])]
+    findings += [f"recipe flag not applied: --{k}" + ("" if v is True else f" {v}") for k, v in d["not_applied"].items()]
+    findings += [f"recipe env not applied: {k}={v}" for k, v in d["env_not_applied"].items()]
+    findings.append(f"recipe: {ref.get('url')} (rendered for {ref.get('rendered_for')}, updated {ref.get('date_updated')}); "
+                    f"tuning seed {json.dumps(ref.get('seed') or {})}")
+    return envelope("recipe", ctx, {"name": "recipes.vllm.ai", "source": ref.get("source")},
+                    "warn" if ref.get("checks") else "pass", metrics, findings=findings,
+                    baseline={"rendering": ref.get("rendering"), "min_vllm_version": ref.get("min_vllm_version"),
+                              "hardware_status": ref.get("hardware_status")},
+                    artifacts=art("recipe", "/in/upstream/recipe.json", ctx, "recipe"))
 
 
 # ------------------------------------------------------------------ storage
@@ -507,6 +580,8 @@ def main():
         adapt_summary("bench-perf", "/in/perf/summary.json",
                       {"name": "guidellm"}, ["max_sustainable_req_per_s", "slo"], ctx,
                       evidence_dir="/in/perf"),
+        adapt_upstream(ctx),
+        adapt_recipe(ctx),
     ) if e is not None]
 
     # Every step's evidence is required for Gate 2: a step that crashed before writing
@@ -532,7 +607,8 @@ def main():
                       "verdicts": verdicts}, indent=2))
 
     # The page is published either way; a failed step stops the pipeline here,
-    # before the HPRD notification and Gate 2.
+    # before the HPRD notification and Gate 2. (recipe / upstream-reference never fail:
+    # their warnings are for the reviewers.)
     failed = [s for s, v in verdicts.items() if v in ("fail", "missing")]
     if failed:
         print(f"Failing steps: {', '.join(failed)}", file=sys.stderr)

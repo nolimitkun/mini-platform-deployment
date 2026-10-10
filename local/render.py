@@ -13,6 +13,7 @@ Local deviations (and why):
   5. eval-security max-asr-absolute 0.30 -> 0.45            (user decision: measured PI ASR 31-40%)
   6. smaller budgets: tune --n-trials 4 --num-prompts 200,
      garak: one probe per family, GuideLLM --max-seconds 30   (minutes instead of hours)
+  7. upstream-window-days 60 -> 365                          (vLLM CI has one 0.5B run, 2026-08)
 """
 import json
 import re
@@ -56,6 +57,7 @@ def gateway_url(gw: str) -> str:
 LOCAL_PARAMS = {
     "hprd-gateway-ref": "kserve/gw-hprd",
     "prod-gateway-ref": "kserve/gw-prod",
+    "upstream-window-days": "365",
 }
 
 
@@ -106,8 +108,10 @@ def main():
             d["data"]["rtx5090x1"] = "1"
         elif kind == "ConfigMap" and name == "internal-mirrors":
             d["data"].update(pypi="https://pypi.org/simple", hf="https://huggingface.co",
-                             **{"trivy-db": "mirror.gcr.io/aquasec/trivy-db:2",
-                                "trivy-java-db": "mirror.gcr.io/aquasec/trivy-java-db:1"})
+                             # trivy tries the list in order; mirror.gcr.io once served a
+                             # manifest whose layer it did not have (BLOB_UNKNOWN, 2026-10-10)
+                             **{"trivy-db": "ghcr.io/aquasecurity/trivy-db:2,mirror.gcr.io/aquasec/trivy-db:2",
+                                "trivy-java-db": "ghcr.io/aquasecurity/trivy-java-db:1,mirror.gcr.io/aquasec/trivy-java-db:1"})
         out.append(d)
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(yaml.safe_dump_all(out, sort_keys=False, width=10_000))

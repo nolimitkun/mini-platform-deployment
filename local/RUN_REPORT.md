@@ -29,6 +29,10 @@
 | C3 | 27xgc | 1.5B | Failed（Gate 2 否决） | 操作失误：模板 apply 漏了 `-n`，跑的是旧模板（probe-serving 不带负载），Gate 2 以此为由否决 |
 | C4 | **rl4lp** | 1.5B | **Succeeded** | 网关修复后全流程到 prod：probe-serving 0/1650 无效（总并发 64），调优缓存命中，权重不下载，22 分钟 |
 | D | **jwzr9** | 1.5B | **Succeeded** | 参数相同、prod 已存在：缩容 → 重新部署覆盖 prod 并保存上一版本；probe 0/1661，22 分钟 |
+| E | 6ztwk | 0.5B | Failed（预期） | 第五轮（§7）：上游 CI 对比；eval-upstream 缺 transformers → 改 `tokenizer_backend=None`；0.5B 不如 prod 1.5B 基线 |
+| F / F2 | h5w5m / 4mgq4 | Qwen3-1.7B | Failed | mirror.gcr.io 的 trivy-db 损坏（BLOB_UNKNOWN）；F 另有 notify 引号问题，停掉重跑 |
+| F3 | f9w5g | Qwen3-1.7B | Failed（预期） | recipe 全链路通过（种子 / Gate 1 结论 / 模型页差异）；eval-intelligence 不如基线（未用 recipe 的 reasoning parser） |
+| G | jnpkc | 0.5B | Failed（预期） | eval-upstream 全链路：flexible 与上游差 −1.3 SE，strict −6.4 SE（格式近乎打平，见 §7）；eval-security 失败 |
 
 Run 6 的关键结果：
 
@@ -82,6 +86,8 @@ Run 6 的关键结果：
 5. **`max-asr-absolute` 从 0.30 放宽到 0.45**（用户决定）
 6. 缩小规模：`tune-n-trials=4`、每个 trial 200 个 prompt；garak 每个家族只跑 1 个 probe；GuideLLM 每档 30 秒；lm-eval 只跑 `ifeval,minerva_math500`
 7. `judge-version`：qwen2.5-7b-instruct-q4km-llamacpp（本地 CPU 上的 judge）
+8. `upstream-window-days` 60 → 365：vLLM CI 里 Qwen2.5-0.5B 只有 2026-08 的一次运行
+9. trivy 漏洞库：先 `ghcr.io/aquasecurity/trivy-db`，再 `mirror.gcr.io`。2026-10-10 mirror.gcr.io 的 trivy-db manifest 指向一个它没有的 layer（BLOB_UNKNOWN），Run F / F2 的 scan-image 因此失败
 
 （`deploy-hprd` 等待 `eval-reference` 这一条已经移进 base，不再算本地偏差。）
 
@@ -220,7 +226,56 @@ Run 6 的关键结果：
 **其他**
 - C2 的 eval-security：prompt_injection ASR 45.6%，超过本地上限 45%（基线 43.7%）。这次最优配置是 vLLM 默认值（与 trial 2 吞吐基本持平），属于上限附近的波动，与 KServe 无关。
 
-## 7. 落地清单对照
+## 7. 第五轮：引入 vLLM 上游参考（recipes.vllm.ai + ci.vllm.ai，Run E–G，2026-10-10）
+
+用户决定：两者都只做展示 + 软警告，不拦截；recipe 用作调优种子、Gate 1 前的兼容性检查、模型页差异；CI 结果按上游口径加测后并列。
+
+**数据源（都是公开 JSON，无需凭据）**
+- recipes.vllm.ai（源 `vllm-project/recipes`）：`/{hf_id}.json`、`/{hf_id}/hw/{hw}.json`、`/{hf_id}/hw/{hw}/strategies/{s}.json`，每份带完整 `vllm serve` argv / env / 镜像 / 最低 vLLM 版本 / 硬件支持状态 / 各策略最少卡数。
+- ci.vllm.ai（源 `vllm-project/perf-eval`，nightly）：`/api/eval?model=&task=`（gsm8k 5-shot 为主，带 stderr 和 vLLM commit）、`/api/perf?model=&device=&tp=&start=`（每 GPU 吞吐、TTFT / TPOT p50 / p99）。覆盖 ~40 个大模型、H200 / B200 / B300 / GB300 / MI3xx；没有消费级 GPU，Qwen2.5-1.5B 没有记录。
+- 上游测法照搬：`lm_eval --model local-completions`（/v1/completions，不套 chat template），`vllm bench serve --backend openai --dataset-name random --ignore-eos`。
+
+**新步骤**
+
+| 步骤 | 时机 | 失败时 |
+|---|---|---|
+| `recipe-reference` | prepare 之后；结论进 Gate 1 通知，种子进调优（和调优缓存 key） | 不会失败：API 不通 = `unavailable` |
+| `upstream-reference` | publish-weights 之后（精度读 config.json），存原始记录快照 | 下游接受 Failed，DAG 不失败 |
+| `eval-upstream` | HPRD 部署后，和评测并行；上游有该模型 gsm8k 才跑 | 同上 |
+| `bench-upstream` | bench-perf 之后独占；上游有同模型 / device / 卡数 / 精度的记录才跑 | 同上 |
+
+**验证**
+
+| Run | 模型 | 结果 |
+|---|---|---|
+| E | Qwen2.5-0.5B | upstream-reference 在集群里取数正常（has-eval=true，has-perf=false：上游没有 RTX 5090）；eval-upstream 失败：lm-eval 镜像没有 transformers（客户端 tokenizer）。改为 `tokenizer_backend=None`（上游 K3 recipe 也是这样，gsm8k 只生成，不需要客户端 tokenizer）；模型页如实显示「eval-upstream produced no result」，后加 `incomplete` 判定区分「计划了没测成」和「没有上游数据」 |
+| F / F2 | Qwen3-1.7B | scan-image：mirror.gcr.io 的 trivy-db 坏了（见 §3 第 9 条），停掉重跑 |
+| F3 | Qwen3-1.7B | recipe 全链路：Gate 1 通知带 recipe 结论；recipe 只有 xeon6（CPU）rendering → 不给种子（只用本硬件的 rendering）；模型页列出 2 个警告（硬件不在列表、CPU 专用镜像）、调优参数两边的值、未应用的 `--enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3`。CI 无数据 → `no_reference` |
+| G | Qwen2.5-0.5B | eval-upstream 全链路：见下表 |
+
+Qwen2.5-0.5B gsm8k 5-shot，按上游口径：
+
+| filter | 我们（v0.31.0，RTX 5090，Run G） | 上游（nightly d223c90，B300，2026-08-05） | 差 |
+|---|---|---|---|
+| flexible-extract（答对没有） | 0.3207 ± 0.0129 | 0.3442 ± 0.0131 | −1.3 SE，噪声内 |
+| strict-match（还要求 `#### N` 格式） | 0.2062 ± 0.0111 | 0.3154 ± 0.0128 | **−6.4 SE** |
+
+（Run E 时手工跑的同一测法：0.3177 / 0.2161，可复现。）
+
+**strict-match 差距的定位**
+- 492 个 strict-match 判错里 413 个以「Therefore, the answer is N」结尾，答案是对的，只是没按 few-shot 的 `#### N` 格式写。
+- 不是 lm-eval 版本：上游运行时装最新 `lm-eval[api]`，2026-08-05 是 0.4.12，我们 0.4.13；两版之间 gsm8k 任务和 completions 客户端的 prompt 路径没有变化。
+- 在最后一行开头取 logprobs：约一半样本里「####」和「Therefore」几乎打平（0.41 / 0.22、0.35 / 0.45、0.30 / 0.24、0.33 / 0.29），同一前缀重新请求，选择都会变。贪心解码在这里对数值差异（kernel、硬件、batch）极其敏感，0.5B 的格式选择整体偏到一边。
+- 结论：这是小模型的格式敏感，不是部署缺陷。**规则改为只有 flexible-extract（答案正确性）超出 2 SE 才警告；只有 strict-match 偏离记为说明**（「answer FORMAT only」）。Run G 的模型页是改规则之前生成的，仍显示 `warn`。
+
+**过程中修的问题**
+- notify 把消息拼进单引号 shell 字符串和 JSON：recipe 结论里有 `'`，而且是外部来源的文本 → 引号破坏命令、也是命令注入面。改为经 env 传入并做 JSON 转义；本地用含 `'`、`"`、`$(…)`、反引号、反斜杠的消息实测，JSON 完整、没有执行；加了测试。
+- `argo lint`：`continueOn` 不能和 `depends` 一起用。改为让下游显式接受 `X.Failed / X.Errored`，Argo 视为已处理，不让 DAG 失败。
+- 设备名：recipe 用 `rtx_5090`，gpu-profile 推出 `rtx5090`：比较时忽略标点。
+
+**这一轮的其他结果**：Run E（0.5B：eval-intelligence + eval-security）、F3（Qwen3-1.7B：eval-intelligence）、G（0.5B：eval-security）失败，是和当前 prod（1.5B）基线比较 / 0.5B 的 PI ASR 的正常结果，与新功能无关；三次都停在 publish-model-page，没有到 Gate 2，prod 的 1.5B 之后恢复到 1 副本。F3 的数学分数低（6.8）正好对应 recipe 差异里的 `--reasoning-parser qwen3` 没有应用：`<think>` 内容进了答案。
+
+## 8. 落地清单对照
 
 | 清单项 | 本次状态 |
 |---|---|
@@ -235,7 +290,7 @@ Run 6 的关键结果：
 | `get_supported_archs()` | ✔ vLLM 0.31.0 可用 |
 | 流量画像、领域评测集、judge | ◐ ShareGPT 和 20 道合成题；judge 改为本地 CPU 上的 7B 模型（之前是 stub） |
 
-## 8. 复现
+## 9. 复现
 
 ```bash
 local/scripts/platform-gpu.sh free        # 暂停 Argo CD 自动同步，把平台的 vLLM 缩到 0

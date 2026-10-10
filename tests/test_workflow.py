@@ -18,7 +18,7 @@ WF = yaml.safe_load(SRC)
 TEMPLATES = {t["name"]: t for t in WF["spec"]["templates"]}
 DAG = TEMPLATES["main"]["dag"]["tasks"]
 TASKS = {t["name"] for t in DAG}
-STATUS = re.compile(r"\.(Succeeded|Failed|Errored)")
+STATUS = re.compile(r"\.(Succeeded|Failed|Errored|Skipped|Omitted)")
 
 
 def deps(task):
@@ -301,3 +301,59 @@ def test_serving_probe_gates_the_page_and_runs_before_the_bench():
     # the drop only shows under load: the probe must bring the production load itself
     assert "--total-concurrency {{workflow.parameters.tune-max-concurrency}}" in probe   # AT production load
     assert "--load-prompts /data/prompts.jsonl" in probe
+
+
+def test_internet_egress_is_limited_to_the_fetch_steps():
+    online = {n for n, t in TEMPLATES.items()
+              if (t.get("metadata") or {}).get("labels", {}).get("egress") == "internet"}
+    assert online == {"download-model", "sync-runtime", "recipe-reference", "upstream-reference"}
+    # the vLLM recipes / CI fetches are anonymous: no secret in those pods
+    for n in ("recipe-reference", "upstream-reference"):
+        assert "secretKeyRef" not in yaml.dump(TEMPLATES[n]), n
+
+
+def test_upstream_comparison_is_informational_and_upstream_shaped():
+    by_name = {t["name"]: t for t in DAG}
+    # never blocks the run: each failure is handled by a dependent accepting it
+    # (Argo then does not fail the DAG; continueOn cannot be combined with depends)
+    handled = " ".join(t.get("depends", "") for t in DAG)
+    for n in ("upstream-reference", "eval-upstream", "bench-upstream"):
+        assert f"{n}.Failed" in handled and f"{n}.Errored" in handled, n
+    pub = (ROOT / "scripts" / "publish_model_page.py").read_text()
+    assert "upstream-reference" not in pub.split("REQUIRED")[1].split("]")[0]
+    # perf measured alone, after the formal bench; page waits for it whatever happened
+    assert "bench-perf" in deps(by_name["bench-upstream"])
+    assert "eval-upstream" in deps(by_name["bench-perf"])
+    assert "bench-upstream" in deps(by_name["publish-model-page"])
+    assert "bench-upstream.Omitted" in by_name["publish-model-page"]["depends"]
+    # upstream's lm-eval setup (perf-eval lib/run_lm_eval.sh), not eval-intelligence's
+    ev = TEMPLATES["eval-upstream"]["container"]["args"][0]
+    assert "--model local-completions" in ev and "/v1/completions" in ev and "--num_fewshot 5" in ev
+    assert "--apply_chat_template" not in ev and "--tasks gsm8k" in ev
+    # results travel by S3 key of this run: skipped steps leave nothing to resolve
+    inputs = {a["name"]: a for a in TEMPLATES["publish-model-page"]["inputs"]["artifacts"]}
+    for n in ("upstream-reference", "upstream-accuracy", "upstream-perf"):
+        assert inputs[n]["optional"] and inputs[n]["s3"]["key"].startswith("{{workflow.name}}/upstream/")
+
+
+def test_recipe_seeds_tuning_and_reaches_gate_1():
+    by_name = {t["name"]: t for t in DAG}
+    assert deps(by_name["recipe-reference"]) == {"prepare"}
+    assert "recipe-reference" in deps(by_name["notify-gate-security"])
+    msg = by_name["notify-gate-security"]["arguments"]["parameters"][0]["value"]
+    assert "{{tasks.recipe-reference.outputs.parameters.summary}}" in msg
+    seed = "{{tasks.recipe-reference.outputs.parameters.seed}}"
+    for n in ("tune-cache", "tune"):
+        assert {"name": "recipe-seed", "value": seed} in by_name[n]["arguments"]["parameters"], n
+    # what is tried changes the result: the seed is part of the cache key
+    assert "recipe-seed-sha256=" in TEMPLATES["tune-cache"]["container"]["args"][0]
+    assert "--recipe-seed '{{inputs.parameters.recipe-seed}}'" in TEMPLATES["tune-vllm"]["container"]["args"][0]
+    # recipe flags outside the search space are never applied: the deploy renders best_config only
+    assert "recipe" not in yaml.dump(TEMPLATES["gitops-deploy"])
+
+
+def test_notify_never_splices_the_message_into_the_shell():
+    # messages carry external text (vLLM recipe summary): env var + JSON escaping only
+    c = TEMPLATES["notify"]["container"]
+    assert "inputs.parameters.message" not in c["args"][0]
+    assert {"name": "MESSAGE", "value": "{{inputs.parameters.message}}"} in c["env"]

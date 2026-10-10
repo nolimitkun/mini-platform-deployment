@@ -29,6 +29,15 @@ def test_seed_list_and_empty():
     assert tv.seed_params([{"max-num-seqs": 64}, {"foo": 1}]) == [{"max-num-seqs": 64}]
 
 
+def test_recipe_seed_is_tried_exactly(monkeypatch):
+    # Kimi-K3 on Hopper: max-num-seqs 5 and gpu-memory-utilization 0.97 are outside the space
+    monkeypatch.setattr(tv, "SPACE", {k: list(v) for k, v in tv.SPACE.items()})
+    recipe = {"max-num-seqs": 5, "max-num-batched-tokens": 4096, "gpu-memory-utilization": 0.97}
+    assert tv.add_to_space(recipe) == {"max-num-seqs": 5, "gpu-memory-utilization": 0.97}
+    assert tv.seed_params(recipe) == [recipe]                 # nothing dropped any more
+    assert tv.add_to_space(recipe) == {}                      # idempotent
+
+
 def test_best_of_includes_the_reference_pass():
     recs = [{"number": "reference", "status": "ok", "value": 900.0, "params": {}},
             {"number": 0, "status": "ok", "value": 800.0, "params": {"max-num-seqs": 64}},

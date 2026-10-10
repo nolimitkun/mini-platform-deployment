@@ -29,6 +29,9 @@ Each Optuna trial:
   5. stop (local) / roll out the next trial (llmisvc), next trial
 --seed-config enqueues known-good configs first (e.g. the previous prod
 best_config.json): with a good seed a handful of trials is enough.
+--recipe-seed (the vLLM recipe for this model and hardware, recipe_reference.py) is
+enqueued next; its values outside the search space are ADDED to it, so the recipe's
+config is tried exactly. Neither is trusted: the measured best wins.
 --n-trials 0 = reference pass only (keep the defaults).
 
 Outputs:
@@ -108,6 +111,19 @@ def seed_params(seed) -> list:
         if kept:
             out.append(kept)
     return out
+
+
+def add_to_space(seed: dict) -> dict:
+    """Recipe values outside the space become candidates (a verified config, e.g.
+    max-num-seqs 5 for Kimi-K3 on Hopper, must be tried as is, not dropped)."""
+    added = {}
+    for k, v in (seed or {}).items():
+        if k in SPACE and v not in SPACE[k]:
+            SPACE[k] = SPACE[k] + [v]
+            added[k] = v
+    if added:
+        print(f"recipe seed: added to the search space {added}", file=sys.stderr)
+    return added
 
 
 # ---------- server lifecycle ----------
@@ -393,6 +409,8 @@ def main():
                    help="Optuna trials after the reference pass (0 = keep the defaults)")
     p.add_argument("--seed-config", default="{}",
                    help="JSON object or list: configs to try first (e.g. previous prod best_config)")
+    p.add_argument("--recipe-seed", default="{}",
+                   help="JSON object: the vLLM recipe's values of search-space keys (tried after --seed-config)")
     p.add_argument("--reference-handoff", default=None,
                    help="shared dir with the lm-eval sidecar; enables the reference pass")
     p.add_argument("--reference-timeout", type=int, default=6 * 3600)
@@ -432,7 +450,9 @@ def run_study(args, out_dir: Path) -> list:
             load_if_exists=True,
             sampler=optuna.samplers.TPESampler(seed=42),
         )
-        for params in seed_params(json.loads(args.seed_config)):
+        recipe = json.loads(args.recipe_seed)
+        add_to_space(recipe)
+        for params in seed_params(json.loads(args.seed_config)) + seed_params(recipe):
             study.enqueue_trial(params, skip_if_exists=True)
         study.optimize(make_objective(args, out_dir), n_trials=args.n_trials)
         trials += [{"number": t.number, "value": t.value, **t.user_attrs} for t in study.trials]

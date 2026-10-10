@@ -41,11 +41,22 @@ flowchart TD
     TC -->|命中: 跳过 GPU| TR
     T --> TR[tune-result<br/>读缓存条目]
     TR --> H[deploy-hprd<br/>LLMISVC，GitOps]
+    P --> RC[recipe-reference<br/>vLLM recipe：种子 + 检查]
+    RC --> N1
+    RC -.种子.-> T
+    W --> UR[upstream-reference<br/>vLLM CI 数据快照]
     H --> ES[eval-security<br/>garak]
     H --> EI[eval-intelligence<br/>lm-eval + 领域评测]
+    H --> PS[probe-serving<br/>带负载、不重试]
+    UR -.有上游 gsm8k.-> EU[eval-upstream<br/>gsm8k 5-shot，上游口径]
+    H --> EU
     ES --> B[bench-perf<br/>GuideLLM, 独占实例]
     EI --> B
-    B --> MP[publish-model-page]
+    PS --> B
+    EU --> B
+    B --> BU[bench-upstream<br/>上游的 ISL/OSL/并发点]
+    UR -.同 GPU/卡数/精度.-> BU
+    BU --> MP[publish-model-page]
     MP --> N2[notify]
     N2 --> G2{{Gate 2<br/>上线审批}}
     G2 --> DP[deploy-prod<br/>LLMISVC，GitOps]
@@ -178,6 +189,34 @@ flowchart TD
 - 回放 OTEL trace，按多档速率 sweep，输出满足 SLO 的最大 QPS。
 - 以 JSON 结果为准，不依赖 HTML 报告。
 
+### 4b. vLLM recipe（[recipes.vllm.ai](https://recipes.vllm.ai)）
+
+recipe 是社区维护的「这个模型在这种硬件上怎么跑」：每个（硬件, 并行策略）一份完整的 `vllm serve` 参数和 env，加上最低 vLLM 版本、支持的硬件、各策略的最少卡数（JSON API，源在 [vllm-project/recipes](https://github.com/vllm-project/recipes)）。`recipe-reference` 在 prepare 之后取一次，用于三处：
+
+| 用途 | 做法 |
+|---|---|
+| 调优种子 | recipe 里属于搜索空间的参数（`max-num-seqs`、`max-num-batched-tokens`、`gpu-memory-utilization`、`kv-cache-dtype`、chunked prefill）作为 Optuna 的种子，排在 `tune-seed-config` 之后；不在搜索空间里的取值（如 K3 在 Hopper 上的 `max-num-seqs 5`）加进候选，保证 recipe 配置被原样试到。**只用我们这种硬件的 rendering**：recipe 没有这个硬件时不给种子（别的硬件、尤其 CPU recipe 的数值不是起点）。种子记入调优缓存 key |
+| 兼容性检查 → Gate 1 | 只警告不失败（recipe 可能滞后）：vLLM 版本低于 `min_vllm_version`、我们的硬件不在列表或被标 unsupported、卡数少于该策略的最少卡数、recipe 用专用镜像（如 `kimi-k3`、ROCm nightly）、recipe 需要 `--trust-remote-code` 而 `allow-remote-code=false`。结论一行写进 Gate 1 通知 |
+| 模型页 | recipe 的参数 / env 和实际部署的并列：调优参数两边的值；recipe 有而我们没用的参数（parser、attention / compilation config…）和 env 逐条列出，供 Gate 2 判断 |
+
+recipe 里搜索空间以外的参数和 env **不会自动应用**：它们可能和平台策略冲突（`--trust-remote-code`、`--load-format fastsafetensors` vs `runai_streamer`、1M 上下文的 `max-model-len`），要用就走评审。
+
+### 7b. 上游对比（vLLM CI，[ci.vllm.ai](https://ci.vllm.ai)）
+
+vLLM 项目每晚用 [vllm-project/perf-eval](https://github.com/vllm-project/perf-eval) 在 H200 / B200 / B300 / GB300 / MI300X / MI355X 上跑主流大模型（Kimi、DeepSeek、GLM、Qwen、gpt-oss…），结果通过公开 JSON API 发布（`/api/eval`、`/api/perf`）。这里把候选模型按**上游的口径**再测一次，和上游并列：
+
+| 对比 | 我们怎么测（照搬 perf-eval） | 和哪些上游记录比 |
+|---|---|---|
+| 准确率 | `lm_eval --model local-completions`（`/v1/completions`，不套 chat template），gsm8k 5-shot，exact_match（strict / flexible）带 stderr | 同一模型的最近一次 gsm8k 5-shot（与 GPU 无关） |
+| 性能 | `vllm bench serve --backend openai --dataset-name random --ignore-eos`，上游测过的 ISL / OSL / 并发点，每 GPU 吞吐 = 总吞吐 / 并行度（TP×DP） | **同模型、同 device、同卡数、同精度**、同 ISL/OSL/并发；每个点取上游最近 5 次的中位数和范围 |
+
+- **只做展示 + 软警告，不拦截**：答案正确性（gsm8k flexible-extract）差异超过合并 stderr 的 2 倍（任一方向：偏高通常说明测法不一致）、或吞吐 / 解码速度低于上游中位数的 `upstream-perf-warn-ratio`（默认 0.8）时，在模型页标 `warn`，供 Gate 2 审批人参考。三个步骤失败（API 不通、没有出网）都不影响流程，模型页注明 `unavailable`。
+- device 和精度自动推断：`gpu-profile` 的 `<device>x<n>` 前缀（`h200x8` → `h200`），精度读 `config.json`（`quantization_config` / `torch_dtype`）；名字和上游不一致时用 `reference-device` / `upstream-precision` 覆盖。上游没有对应记录时（例如 RTX 5090、或模型不在上游列表里）显示 `no_reference` 并列出上游有哪些配置。
+- strict-match（还要求 few-shot 的 `#### N` 格式）只偏离时记为说明、不警告：小模型在这里常是近乎打平的格式选择，换 kernel / 硬件 / batch 就整体偏到另一边（0.5B 实测 strict 差 6 SE，而 flexible 只差 1.3 SE，见 local/RUN_REPORT.md §7）。
+- 性能经 HPRD gateway 测，上游是客户端和 server 在同一台机器：TTFT 含 gateway 开销，所以只用吞吐和 TPOT 告警，TTFT 只展示。
+- 推理模型（K3、DeepSeek-R1 等）的 gsm8k 需要很长的生成长度：把上游 workload YAML 里的 `max_gen_toks` / `max_length` 填进 `upstream-lm-eval-args`，否则答案被截断、分数偏低。
+- 上游数据每晚变化：`upstream-reference` 把这次用到的原始记录存为 `snapshot.json`，模型页的对比可以复查。
+
 ### 8. 生产部署与验证
 
 - smoke test：确认 endpoint 提供的是预期模型，几条请求返回非空回答，延迟在 2 倍 TTFT SLO 以内。
@@ -191,7 +230,7 @@ flowchart TD
 - **权重**：只扫描一次，之后从带 checksum 清单的持久存储读取，不依赖 workflow 的临时 PVC。
 - **Runtime**：只按 digest 引用。
 - **审批**：必须有人工记录的决定；只有 sensor 的 service account 能 resume；审批人不能是提交者（四眼原则，在 sensor 里校验）。
-- **网络**：默认禁止出网，只有 `download-model` 和 `sync-runtime` 带 `egress=internet` 标签（见 `k8s/networkpolicy.yaml`）。其余步骤在运行时需要的外部资源，都通过 ConfigMap `internal-mirrors` 指向内部镜像，包括：PyPI、HF 数据集（`HF_ENDPOINT`）、Trivy 漏洞库（`TRIVY_DB_REPOSITORY` / `TRIVY_JAVA_DB_REPOSITORY`）。nltk 数据直接打进 lm-eval 镜像。
+- **网络**：默认禁止出网，只有 `download-model`、`sync-runtime`、`recipe-reference` 和 `upstream-reference`（匿名 GET 公开的 vLLM recipe / CI 结果，pod 里没有任何凭据；地址在 `internal-mirrors` 的 `vllm-recipes` / `vllm-ci`，出网受限时指向出口代理或内部缓存）带 `egress=internet` 标签（见 `k8s/networkpolicy.yaml`）。其余步骤在运行时需要的外部资源，都通过 ConfigMap `internal-mirrors` 指向内部镜像，包括：PyPI、HF 数据集（`HF_ENDPOINT`）、Trivy 漏洞库（`TRIVY_DB_REPOSITORY` / `TRIVY_JAVA_DB_REPOSITORY`）。nltk 数据直接打进 lm-eval 镜像。
   - 注意：策略要靠 CNI 执行（Calico、Cilium 等）。minikube 默认的 bridge CNI **不会执行**这些策略，本地实测没有标签的 pod 照样能访问外网。
 - **数据不出内网**：judge 模型、评测和压测全部在内部完成。
 - **供应链**：所有工具镜像都应从内部仓库按 digest 引用（目前的 `:latest` 是占位符），并用 Kyverno 或 Gatekeeper 强制执行。
@@ -307,6 +346,12 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `lm-eval-tasks` | 见模板 | 改动后旧基线不可比 |
 | `license-allowlist` | `apache-2.0,mit,llama3.x,gemma` | 不在列表中 → 告警 |
 | `allow-pickle` / `allow-remote-code` | `false` | 仅在评审通过后放行 |
+| `reference-device` | `auto` | recipe 和上游 CI 里查找用的硬件名；auto = `gpu-profile` 前缀（`h200x8` → `h200`，忽略标点：`rtx5090` = `rtx_5090`） |
+| `upstream-precision` | `auto` | 上游对比用的精度；auto = 从 `config.json` 推断 |
+| `upstream-window-days` | `60` | 只用这段时间内的上游记录 |
+| `upstream-max-points` | `4` | 最多测几个上游性能点（取上游最近测过的形状） |
+| `upstream-perf-warn-ratio` | `0.8` | 吞吐或解码速度低于上游中位数的这个比例 → 警告 |
+| `upstream-lm-eval-args` | `num_concurrent=64,...` | gsm8k 对比的 lm-eval model_args；推理模型照上游 recipe 加 `max_gen_toks` |
 
 ---
 

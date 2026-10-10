@@ -16,7 +16,8 @@
 #   - runtime: mirrored once, then referenced ONLY by digest (never by tag).
 #   - gates: a human decision recorded by the approval sensor is REQUIRED;
 #     no timeout ever turns into an approval.
-#   - network: only download-model and sync-runtime may reach the internet
+#   - network: only download-model, sync-runtime, recipe-reference and upstream-reference
+#     (public vLLM recipes / CI results, read-only, no credential) may reach the internet
 #     (label egress=internet, see networkpolicy.yaml); everything else is internal.
 #
 # Supply chain: every image below must be pinned by digest from your internal
@@ -141,6 +142,25 @@ spec:
         value: "false"
       - name: lm-eval-tasks
         value: "mmlu_pro,gpqa_diamond_cot_zeroshot,bbh_cot_zeroshot,ifeval,minerva_math500,french_bench_gen,ruler"
+      # --- vLLM references: recipes.vllm.ai (serving config) and ci.vllm.ai (results) ---
+      # Informational, never block. Device tag used to look the model up in both;
+      # "auto" = gpu-profile prefix (h200x8 -> h200; punctuation ignored, rtx5090 = rtx_5090).
+      - name: reference-device
+        value: "auto"
+      # Upstream CI precision; "auto" = from the checkpoint's config.json.
+      - name: upstream-precision
+        value: "auto"
+      - name: upstream-window-days   # only upstream runs this recent
+        value: "60"
+      - name: upstream-max-points    # perf points measured (most recently run upstream shapes)
+        value: "4"
+      - name: upstream-perf-warn-ratio   # warn when throughput or decode speed < ratio x upstream
+        value: "0.8"
+      # Extra lm-eval model_args for the gsm8k comparison. Reasoning models: copy
+      # max_gen_toks / max_length from the model's upstream recipe
+      # (github.com/vllm-project/perf-eval workloads/), or they are cut short.
+      - name: upstream-lm-eval-args
+        value: "num_concurrent=64,max_retries=3,tokenized_requests=False"
   # The shared NAS, read-write from this cluster only. RWX: download, scans and
   # compat-check run on different nodes.
   volumes:
@@ -193,13 +213,18 @@ spec:
                 - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
                 # published by now: the staging directory has been renamed
                 - {name: model-dir, value: "/weights/{{workflow.outputs.parameters.weights-path}}"}
+          # vLLM recipe (recipes.vllm.ai) for this model on our hardware: tuning seed +
+          # warnings for the Gate 1 reviewer. Never fails (unreachable = a status).
+          - name: recipe-reference
+            template: recipe-reference
+            depends: "prepare"
           - name: notify-gate-security
             template: notify
-            depends: "compat-check"
+            depends: "compat-check && recipe-reference"
             arguments:
               parameters:
                 - name: message
-                  value: "{{workflow.outputs.parameters.model-id}} passed static scans and compatibility checks (warnings, if any, need review). Security approval requested for run {{workflow.name}}."
+                  value: "{{workflow.outputs.parameters.model-id}} passed static scans and compatibility checks (warnings, if any, need review). {{tasks.recipe-reference.outputs.parameters.summary}}. Security approval requested for run {{workflow.name}}."
           - name: gate-security
             template: human-gate
             depends: "notify-gate-security"
@@ -217,6 +242,7 @@ spec:
             arguments:
               parameters:
                 - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
+                - {name: recipe-seed,    value: "{{tasks.recipe-reference.outputs.parameters.seed}}"}
           - name: tune
             template: tune-vllm
             depends: "tune-cache"
@@ -225,6 +251,7 @@ spec:
               parameters:
                 - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
                 - {name: cache-prefix,  value: "{{tasks.tune-cache.outputs.parameters.prefix}}"}
+                - {name: recipe-seed,   value: "{{tasks.recipe-reference.outputs.parameters.seed}}"}
           # Single source of the results whether tune ran or was skipped (a bare
           # "tune" dependency = Succeeded or Skipped): the cache entry.
           - name: tune-result
@@ -262,6 +289,20 @@ spec:
           - name: probe-serving
             template: probe-serving
             depends: "deploy-hprd"
+          # --- upstream reference (vLLM CI): informational, never blocks the run ---
+          # Fetched once the weights are published (config.json gives the precision);
+          # a failure (API down, no egress) only leaves the comparison out of the page.
+          # Each of the three steps has a dependent that also accepts its .Failed/.Errored
+          # (bench-perf, publish-model-page), which is what keeps a failure from failing
+          # the DAG (continueOn cannot be combined with depends).
+          - name: upstream-reference
+            template: upstream-reference
+            depends: "publish-weights"
+          # gsm8k 5-shot exactly as upstream runs it; accuracy does not depend on the GPU
+          - name: eval-upstream
+            template: eval-upstream
+            depends: "deploy-hprd && upstream-reference.Succeeded"
+            when: "{{tasks.upstream-reference.outputs.parameters.has-eval}} == true"
           # --- perf bench runs ALONE, after the evals ---
           # garak (thousands of prompts) and lm-eval would otherwise load the same
           # HPRD instance and corrupt the latency / max QPS measurements.
@@ -270,7 +311,19 @@ spec:
             depends: >-
               (eval-security.Succeeded || eval-security.Failed || eval-security.Errored) &&
               (eval-intelligence.Succeeded || eval-intelligence.Failed || eval-intelligence.Errored) &&
-              (probe-serving.Succeeded || probe-serving.Failed || probe-serving.Errored)
+              (probe-serving.Succeeded || probe-serving.Failed || probe-serving.Errored) &&
+              (eval-upstream.Succeeded || eval-upstream.Failed || eval-upstream.Errored ||
+               eval-upstream.Skipped || eval-upstream.Omitted)
+          # upstream's perf points (same device / GPUs / precision), alone after bench-perf
+          - name: bench-upstream
+            template: bench-upstream
+            depends: >-
+              (bench-perf.Succeeded || bench-perf.Failed || bench-perf.Errored) &&
+              upstream-reference.Succeeded
+            when: "{{tasks.upstream-reference.outputs.parameters.has-perf}} == true"
+            arguments:
+              parameters:
+                - {name: runtime-image, value: "{{tasks.sync-runtime.outputs.parameters.image}}"}
           # --- centralise + notify ---
           - name: publish-model-page
             template: publish-model-page
@@ -280,7 +333,12 @@ spec:
               (eval-security.Succeeded || eval-security.Failed || eval-security.Errored) &&
               (eval-intelligence.Succeeded || eval-intelligence.Failed || eval-intelligence.Errored) &&
               (probe-serving.Succeeded || probe-serving.Failed || probe-serving.Errored) &&
-              (bench-perf.Succeeded || bench-perf.Failed || bench-perf.Errored)
+              (bench-perf.Succeeded || bench-perf.Failed || bench-perf.Errored) &&
+              (bench-upstream.Succeeded || bench-upstream.Failed || bench-upstream.Errored ||
+               bench-upstream.Skipped || bench-upstream.Omitted) &&
+              (upstream-reference.Succeeded || upstream-reference.Failed || upstream-reference.Errored)
+            # the upstream comparison is read from S3 keys of this run (its steps may
+            # have been skipped or omitted: no artifact references to resolve)
             arguments:
               artifacts:
                 - {name: scan,         from: "{{tasks.scan-model.outputs.artifacts.scan}}"}
@@ -757,7 +815,7 @@ spec:
     # be audited. A failed tune leaves no best_config.json, so it never counts as a hit.
     - name: tune-cache
       inputs:
-        parameters: [{name: runtime-digest}]
+        parameters: [{name: runtime-digest}, {name: recipe-seed}]
         artifacts:
           - name: prompts
             path: /data/prompts.jsonl
@@ -793,6 +851,7 @@ spec:
             tune-max-concurrency={{workflow.parameters.tune-max-concurrency}}
             tune-n-trials={{workflow.parameters.tune-n-trials}}
             tune-seed-config-sha256=$(printf '%s' '{{workflow.parameters.tune-seed-config}}' | h)
+            recipe-seed-sha256=$(printf '%s' '{{inputs.parameters.recipe-seed}}' | h)
             tune-script-sha256=$TUNE_PY
             render-script-sha256=$RENDER_PY
             lm-eval-tasks={{workflow.parameters.lm-eval-tasks}}
@@ -845,7 +904,7 @@ spec:
         semaphores:
           - configMapKeyRef: {name: gpu-pool-limits, key: "{{workflow.parameters.gpu-profile}}"}
       inputs:
-        parameters: [{name: runtime-image}, {name: cache-prefix}]
+        parameters: [{name: runtime-image}, {name: cache-prefix}, {name: recipe-seed}]
         artifacts:
           - name: prompts              # same traffic profile as bench-perf
             path: /data/prompts.jsonl
@@ -884,6 +943,7 @@ spec:
             --max-concurrency {{workflow.parameters.tune-max-concurrency}}
             --n-trials {{workflow.parameters.tune-n-trials}}
             --seed-config '{{workflow.parameters.tune-seed-config}}'
+            --recipe-seed '{{inputs.parameters.recipe-seed}}'
             --startup-timeout {{workflow.parameters.vllm-startup-timeout}}
             --reference-handoff /handoff
             --out-dir /out;
@@ -1470,6 +1530,193 @@ spec:
       outputs:
         artifacts: [{name: probe, path: /out, optional: true}]
 
+    # Upstream reference (upstream_reference.py): vLLM's own CI results for this model
+    # (https://ci.vllm.ai, produced by github.com/vllm-project/perf-eval). Public JSON,
+    # read-only GET, no credential in the pod; the API base comes from internal-mirrors
+    # (key vllm-ci: point it at the egress proxy / an internal cache if direct egress is closed).
+    # Keeps a snapshot (the upstream data changes every night) and plans the measurements:
+    # gsm8k if upstream has it for this model, perf points if upstream ran it on the same
+    # device / GPU count / precision.
+    - name: upstream-reference
+      metadata:
+        labels: {egress: internet}
+      retryStrategy: {limit: 2, retryPolicy: Always, backoff: {duration: 30s, factor: 2}}
+      container:
+        image: registry.internal/tools/python:3.12
+        command: [sh, -c]
+        env:
+          - name: VLLM_CI_API
+            valueFrom: {configMapKeyRef: {name: internal-mirrors, key: vllm-ci}}
+        args:
+          - >
+            python3 /scripts/upstream_reference.py fetch
+            --api "$VLLM_CI_API"
+            --hf-repo {{workflow.parameters.hf-repo}}
+            --model-dir /weights/{{workflow.outputs.parameters.weights-path}}
+            --gpu-profile {{workflow.parameters.gpu-profile}}
+            --parallelism '{{workflow.parameters.parallelism}}'
+            --device {{workflow.parameters.reference-device}}
+            --precision {{workflow.parameters.upstream-precision}}
+            --vllm-version {{workflow.parameters.vllm-version}}
+            --window-days {{workflow.parameters.upstream-window-days}}
+            --max-points {{workflow.parameters.upstream-max-points}}
+            --out-dir /out
+        volumeMounts:
+          - {name: weights, mountPath: /weights, readOnly: true}
+          - {name: scripts, mountPath: /scripts}
+      volumes:
+        - name: scripts
+          configMap: {name: upstream-reference-script}
+      outputs:
+        parameters:
+          - {name: has-eval, valueFrom: {path: /out/has-eval}}
+          - {name: has-perf, valueFrom: {path: /out/has-perf}}
+        artifacts:
+          # key-only S3 (artifacts-bucket): read back by eval-upstream / bench-upstream /
+          # publish-model-page without artifact references (those may be skipped)
+          - name: reference
+            path: /out/reference.json
+            archive: {none: {}}
+            s3: {key: "{{workflow.name}}/upstream/reference.json"}
+          - name: snapshot
+            path: /out/snapshot.json
+            archive: {none: {}}
+            s3: {key: "{{workflow.name}}/upstream/snapshot.json"}
+
+    # vLLM recipe (recipe_reference.py): https://recipes.vllm.ai JSON API (recipes repo
+    # github.com/vllm-project/recipes). Public, read-only GET, no credential in the pod;
+    # API base from internal-mirrors (key vllm-recipes). Outputs the tuning seed (recipe
+    # values of OUR search-space keys, only from a rendering for our hardware), the Gate 1
+    # summary line and recipe.json for the model page. Exits 0 even when the API is down.
+    - name: recipe-reference
+      metadata:
+        labels: {egress: internet}
+      retryStrategy: {limit: 2, retryPolicy: Always, backoff: {duration: 30s, factor: 2}}
+      container:
+        image: registry.internal/tools/python:3.12
+        command: [sh, -c]
+        env:
+          - name: VLLM_RECIPES_API
+            valueFrom: {configMapKeyRef: {name: internal-mirrors, key: vllm-recipes}}
+        args:
+          - >
+            python3 /scripts/recipe_reference.py fetch
+            --api "$VLLM_RECIPES_API"
+            --hf-repo {{workflow.parameters.hf-repo}}
+            --gpu-profile {{workflow.parameters.gpu-profile}}
+            --device {{workflow.parameters.reference-device}}
+            --parallelism '{{workflow.parameters.parallelism}}'
+            --vllm-version {{workflow.parameters.vllm-version}}
+            --allow-remote-code {{workflow.parameters.allow-remote-code}}
+            --out-dir /out
+        volumeMounts: [{name: scripts, mountPath: /scripts}]
+      volumes:
+        - name: scripts
+          configMap: {name: upstream-reference-script}
+      outputs:
+        parameters:
+          - {name: seed,    valueFrom: {path: /out/seed}}
+          - {name: summary, valueFrom: {path: /out/summary}}
+        artifacts:
+          - name: recipe
+            path: /out/recipe.json
+            archive: {none: {}}
+            s3: {key: "{{workflow.name}}/upstream/recipe.json"}
+
+    # gsm8k 5-shot as upstream runs it (perf-eval lib/run_lm_eval.sh): local-completions on
+    # /v1/completions, no chat template. Different from eval-intelligence on purpose (chat
+    # endpoint): only the upstream setup is comparable with upstream's number.
+    - name: eval-upstream
+      inputs:
+        artifacts:
+          - name: reference
+            path: /ref/reference.json
+            s3: {key: "{{workflow.name}}/upstream/reference.json"}
+      container:
+        image: registry.internal/tools/lm-eval:0.4.x     # same pinned image as eval-intelligence
+        command: [sh, -c]
+        env:
+          - name: HF_ENDPOINT              # task datasets: no internet in this pod
+            valueFrom: {configMapKeyRef: {name: internal-mirrors, key: hf}}
+          - name: OPENAI_API_KEY
+            valueFrom: {secretKeyRef: {name: hprd-model-key, key: key}}
+        args:
+          - |
+            set -e
+            mkdir -p /out
+            # no client tokenizer (tokenizer_backend=None, as upstream's recipes): gsm8k only
+            # generates, and the served name (repo@rev) is not an HF id anyway
+            lm_eval --model local-completions \
+              --model_args "model={{workflow.outputs.parameters.model-id}},base_url={{workflow.outputs.parameters.hprd-url}}/v1/completions,tokenizer_backend=None,{{workflow.parameters.upstream-lm-eval-args}}" \
+              --tasks gsm8k \
+              --num_fewshot 5 \
+              --log_samples \
+              --output_path /out/lm_eval
+            python3 /scripts/upstream_reference.py compare-eval \
+              --reference /ref/reference.json --lm-eval-dir /out/lm_eval --out /out/accuracy.json
+        volumeMounts:
+          - {name: scripts, mountPath: /scripts}
+      volumes:
+        - name: scripts
+          configMap: {name: upstream-reference-script}
+      outputs:
+        artifacts:
+          - name: accuracy
+            path: /out/accuracy.json
+            optional: true
+            archive: {none: {}}
+            s3: {key: "{{workflow.name}}/upstream/accuracy.json"}
+          - name: lm-eval                # per-sample logs, evidence
+            path: /out/lm_eval
+            optional: true
+
+    # Upstream's perf points against the HPRD candidate (perf-eval lib/run_vllm_bench.sh:
+    # random dataset, exact ISL/OSL with --ignore-eos, /v1/completions). Client = the
+    # runtime image, as in tune-vllm. Through the HPRD gateway, unlike upstream (client next
+    # to the server): TTFT includes the gateway, so only throughput / decode speed warn.
+    - name: bench-upstream
+      inputs:
+        parameters: [{name: runtime-image}]
+        artifacts:
+          - name: reference
+            path: /ref/reference.json
+            s3: {key: "{{workflow.name}}/upstream/reference.json"}
+      container:
+        image: "{{inputs.parameters.runtime-image}}"
+        command: [sh, -c]
+        env:
+          - name: PIP_INDEX_URL
+            valueFrom: {configMapKeyRef: {name: internal-mirrors, key: pypi}}
+          - name: OPENAI_API_KEY
+            valueFrom: {secretKeyRef: {name: hprd-model-key, key: key}}
+        args:
+          # `vllm bench serve` deps (vllm[bench] extra) without reinstalling vllm, as in tune-vllm
+          - >
+            pip install -q --index-url "$PIP_INDEX_URL" pandas datasets &&
+            python3 /scripts/upstream_reference.py bench
+            --reference /ref/reference.json
+            --base-url {{workflow.outputs.parameters.hprd-url}}
+            --model {{workflow.outputs.parameters.model-id}}
+            --tokenizer /weights/{{workflow.outputs.parameters.weights-path}}
+            --warn-ratio {{workflow.parameters.upstream-perf-warn-ratio}}
+            --out-dir /out
+        volumeMounts:
+          - {name: weights, mountPath: /weights, readOnly: true}
+          - {name: scripts, mountPath: /scripts}
+      volumes:
+        - name: scripts
+          configMap: {name: upstream-reference-script}
+      outputs:
+        artifacts:
+          - name: perf
+            path: /out/perf.json
+            optional: true
+            archive: {none: {}}
+            s3: {key: "{{workflow.name}}/upstream/perf.json"}
+          - name: raw                    # vllm bench result per point, evidence
+            path: /out
+            optional: true
+
     # Formal perf bench with GuideLLM (pinned 0.8.0).
     # - Replays real traffic exported from OTEL traces (prod/HPRD gateway, Langfuse...)
     # - Sweeps request rates, then a script checks the SLO per rate and computes
@@ -1572,6 +1819,15 @@ spec:
           - {name: intelligence, path: /in/intelligence,    optional: true}
           - {name: perf,         path: /in/perf,            optional: true}
           - {name: serving,      path: /in/serving,         optional: true}
+          # upstream comparison (informational): S3 keys of this run, absent when skipped
+          - {name: upstream-reference, path: /in/upstream/reference.json, optional: true,
+             s3: {key: "{{workflow.name}}/upstream/reference.json"}}
+          - {name: upstream-accuracy,  path: /in/upstream/accuracy.json,  optional: true,
+             s3: {key: "{{workflow.name}}/upstream/accuracy.json"}}
+          - {name: upstream-perf,      path: /in/upstream/perf.json,      optional: true,
+             s3: {key: "{{workflow.name}}/upstream/perf.json"}}
+          - {name: recipe,             path: /in/upstream/recipe.json,    optional: true,
+             s3: {key: "{{workflow.name}}/upstream/recipe.json"}}
       container:
         image: registry.internal/tools/model-page-publisher:latest   # python3 + boto3 + git
         command: [sh, -c]
@@ -1614,16 +1870,20 @@ spec:
         parameters:
           - name: message
             value: "{{workflow.outputs.parameters.model-id}} is on HPRD. Model page ready, waiting for prod approval."
+      # The message carries external text (e.g. the vLLM recipe summary): it reaches the
+      # shell only through an env var and is JSON-escaped, never spliced into the command.
       container:
         image: curlimages/curl:latest
         command: [sh, -c]
         args:
-          - >
-            curl -X POST "$WEBHOOK" -H 'Content-Type: application/json'
-            -d '{"text":"{{inputs.parameters.message}}"}'
+          - |
+            text=$(printf '%s' "$MESSAGE" | tr '\n\r\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g')
+            curl -X POST "$WEBHOOK" -H 'Content-Type: application/json' --data-binary "{\"text\":\"$text\"}"
         env:
           - name: WEBHOOK
             valueFrom: {secretKeyRef: {name: notify-webhook, key: url}}
+          - name: MESSAGE
+            value: "{{inputs.parameters.message}}"
 
     # After a successful prod deployment, this model's summaries become the
     # baselines for the next candidates. The previous baseline is archived first,

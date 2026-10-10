@@ -26,10 +26,12 @@ configMapGenerator:
     files: [scripts/render_llmisvc.py]
   - name: serving-probe-script        # probe-serving
     files: [scripts/serving_probe.py]
+  - name: upstream-reference-script  # recipe-reference, upstream-reference, eval-upstream, bench-upstream
+    files: [scripts/upstream_reference.py, scripts/recipe_reference.py]
   - name: eval-scripts
     files: [scripts/lm_eval_scores.py]
-  - name: publish-model-page-script
-    files: [scripts/publish_model_page.py]
+  - name: publish-model-page-script  # imports recipe_reference (recipe vs deployed diff)
+    files: [scripts/publish_model_page.py, scripts/recipe_reference.py]
 
   # --- GPU semaphore: max concurrent GPU pods (tune, which also runs the reference eval) per profile,
   #     across all onboardings. Keys must match the gpu-profile parameter. ---
@@ -48,3 +50,5 @@ configMapGenerator:
       - hf=https://hf-mirror.internal                          # lm-eval task datasets (HF_ENDPOINT)
       - trivy-db=registry.internal/mirrors/trivy-db:2          # trivy vulnerability DB (OCI)
       - trivy-java-db=registry.internal/mirrors/trivy-java-db:1
+      - vllm-ci=https://ci.vllm.ai                             # upstream reference (vLLM CI results API)
+      - vllm-recipes=https://recipes.vllm.ai                   # vLLM recipes JSON API
