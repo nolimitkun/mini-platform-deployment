@@ -5,11 +5,10 @@
 #   local/scripts/setup.sh [--skip-images]
 #
 # Prerequisites: minikube profile mini-platform running with the platform deployed
-# (mini-platform-deployment), including its model-serving app: the namespaces
+# (mini-platform-deployment), including its KServe apps (the LLMInferenceService
+# controller, LWS, cert-manager) and its model-serving app: the namespaces
 # model-onboarding / model-hprd / model-prod, the weight store's buckets and accounts,
-# and the pipeline's credentials there come from it. The platform GPU freed
-# (local/scripts/platform-gpu.sh free) while the platform vLLM still holds it;
-# kubectl context = mini-platform.
+# and the pipeline's credentials there come from it. kubectl context = mini-platform.
 set -euo pipefail
 
 PROFILE=mini-platform
@@ -66,8 +65,14 @@ kubectl apply -k "$LOCAL/infra/model-registry-ui"
 kubectl apply -f "$LOCAL/infra/approval-rbac.yaml" -f "$LOCAL/infra/argo-server-readonly.yaml"
 
 # ------------------------------------------------------------------ 2b. serving stack + NAS
-log "KServe LLMInferenceService stack (routes on the platform's agentgateway)"
-"$LOCAL/infra/kserve/install.sh"
+log "KServe LLMInferenceService stack (the platform's, routes on its agentgateway)"
+if ! { kubectl wait --for=condition=Established --timeout=10s crd/llminferenceservices.serving.kserve.io \
+          crd/inferencepools.inference.networking.k8s.io crd/leaderworkersets.leaderworkerset.x-k8s.io &&
+        kubectl -n kserve wait --for=condition=Available --timeout=10s deploy/llmisvc-controller-manager &&
+        kubectl -n kserve get llminferenceserviceconfig kserve-config-llm-template; } >/dev/null; then
+  echo "KServe is not ready: deploy the platform's kserve-* apps first (mini-platform-deployment)" >&2
+  exit 1
+fi
 log "Work volume (hostPath) + compile caches"
 minikube -p "$PROFILE" ssh -- "sudo mkdir -p /data/onboarding/weights /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod && sudo chmod 0777 /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod"
 kubectl apply -f "$LOCAL/infra/weights-storage.yaml"

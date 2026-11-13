@@ -96,7 +96,7 @@ def test_invalid_image_lock_fails_before_rendering(tmp_path, mapping):
 
 
 @pytest.mark.parametrize("script,args", [
-    ("teardown.sh", []), ("platform-gpu.sh", ["free"]), ("platform-gpu.sh", ["restore"]),
+    ("teardown.sh", []),
 ])
 def test_destructive_local_scripts_refuse_another_cluster(tmp_path, script, args):
     binary = tmp_path / "kubectl"
@@ -109,28 +109,3 @@ def test_destructive_local_scripts_refuse_another_cluster(tmp_path, script, args
                             capture_output=True, text=True)
     assert result.returncode == 1 and "refusing" in result.stderr
     assert log.read_text().splitlines() == ["config current-context"]
-
-
-def test_installer_brings_no_gateway_of_its_own(tmp_path):
-    # Exercise the installer with fake tools, without a cluster, registry or network:
-    # KServe's routes attach to the platform's agentgateway, so no Envoy Gateway,
-    # GatewayClass or Gateway is installed here.
-    folder = tmp_path / "infra/kserve"
-    folder.mkdir(parents=True)
-    script = folder / "install.sh"
-    script.write_text((ROOT / "local/infra/kserve/install.sh").read_text())
-    (tmp_path / "build/kserve-v0.21.0/charts").mkdir(parents=True)
-    binaries = tmp_path / "bin"
-    binaries.mkdir()
-    for name in ("helm", "kubectl"):
-        binary = binaries / name
-        binary.write_text('#!/bin/bash\nprintf "%s %s\\n" "' + name + '" "$*" >> "$CALL_LOG"\n'
-                          'if [[ "$*" == *"-f -"* ]]; then cat >>"$CALL_LOG"; fi\n')
-        binary.chmod(0o755)
-    log = tmp_path / "calls"
-    env = {**os.environ, "PATH": str(binaries) + ":" + os.environ["PATH"], "CALL_LOG": str(log)}
-    result = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
-    assert result.returncode == 0, result.stderr
-    calls = log.read_text()
-    assert "helm upgrade -i kserve-llmisvc-resources" in calls
-    assert "envoy" not in calls.lower() and "kind: Gateway" not in calls

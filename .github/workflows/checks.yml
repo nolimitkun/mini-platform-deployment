@@ -20,7 +20,7 @@ jobs:
         run: kubectl kustomize . > /tmp/onboarding.yaml
       - name: Check shell syntax and whitespace
         run: |
-          for script in local/scripts/*.sh local/infra/kserve/install.sh; do
+          for script in local/scripts/*.sh; do
             bash -n "$script"
           done
           git diff --check
