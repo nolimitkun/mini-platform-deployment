@@ -311,7 +311,7 @@ def test_offline_steps_get_their_mirrors():
 
 
 GITOPS_FLAGS = {"--env", "--name", "--manifest", "--remove", "--if-exists", "--rollback",
-                "--wait-healthy", "--timeout", "--transaction"}
+                "--wait-healthy", "--timeout", "--transaction", "--catalog", "--served-model", "--out"}
 
 
 def test_gitops_promote_calls_use_only_the_contract():
@@ -460,3 +460,18 @@ def test_production_deploy_and_smoke_failures_share_transactional_rollback():
         assert env_values(container)["RUN_NAME"] == "{{workflow.name}}"
         assert '--transaction "${RUN_NAME}"' in container["args"][0]
     assert "--rollback" in TEMPLATES["gitops-rollback"]["container"]["args"][0]
+
+
+def test_catalog_promotion_follows_a_smoke_tested_prod_release_only_when_asked():
+    by_name = {t["name"]: t for t in DAG}
+    task = by_name["promote-catalog"]
+    assert deps(task) == {"mark-prod"}            # after the smoke test passed, never on rollback
+    assert task["when"] == "'{{workflow.parameters.catalog-name}}' != ''"
+    container = TEMPLATES["gitops-catalog"]["container"]
+    env = env_values(container)
+    assert env["WF_CATALOG_NAME"] == "{{workflow.parameters.catalog-name}}"
+    assert env["OUT_MODEL_ID"] == "{{workflow.outputs.parameters.model-id}}"
+    args = container["args"][0]
+    assert "--env prod" in args and '--transaction "${RUN_NAME}"' in args
+    out = TEMPLATES["gitops-catalog"]["outputs"]["parameters"][0]
+    assert out["globalName"] == "catalog-change"

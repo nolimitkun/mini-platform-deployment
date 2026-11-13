@@ -159,3 +159,27 @@ def test_promotions_require_transaction_before_any_kubernetes_call(monkeypatch):
     with pytest.raises(SystemExit):
         run(monkeypatch, "--rollback")
     assert kube.calls == []
+
+
+def test_catalog_change_names_the_release_and_refuses_a_missing_one(monkeypatch, tmp_path):
+    kube = FakeKube(current=release("a"))
+    monkeypatch.setattr(gp, "kubectl", kube)
+    out = tmp_path / "change.json"
+    monkeypatch.setattr(sys, "argv", ["gitops-promote", "--env", "prod", "--name", "model", "--transaction", "wf-1",
+                                      "--catalog", "qwen3.6-27b", "--served-model", "org/model@" + "a" * 40,
+                                      "--out", str(out)])
+    gp.main()
+    assert json.loads(out.read_text()) == {"catalog": "qwen3.6-27b", "deployment": "model-prod/model",
+                                           "servedModel": "org/model@" + "a" * 40, "transaction": "wf-1"}
+    assert not [c for c in kube.calls if c[0][0] == "apply"]     # changes nothing in the cluster
+    monkeypatch.setattr(gp, "kubectl", FakeKube(current=None))
+    with pytest.raises(SystemExit, match="does not exist"):
+        gp.main()
+
+
+def test_catalog_change_is_prod_only(monkeypatch, tmp_path):
+    monkeypatch.setattr(gp, "kubectl", FakeKube(current=release("a")))
+    monkeypatch.setattr(sys, "argv", ["gitops-promote", "--env", "hprd", "--name", "model", "--transaction", "wf-1",
+                                      "--catalog", "m", "--served-model", "x", "--out", str(tmp_path / "o")])
+    with pytest.raises(SystemExit):
+        gp.main()

@@ -10,7 +10,8 @@ local/
 ├── gitops-promote/   local implementation of gitops-promote (kubectl instead of Git + ArgoCD)
 ├── data/             traffic profile + domain eval set generators
 ├── render.py         base kustomize output -> local/build/ with local patches
-└── scripts/          setup.sh, submit.sh, approve.sh, teardown.sh
+├── catalog_promote.py  edits one catalog/models.yaml entry (used by promote-catalog.sh)
+└── scripts/          setup.sh, submit.sh, approve.sh, promote-catalog.sh, teardown.sh
 ```
 
 | Real environment | Local stand-in |
@@ -23,6 +24,7 @@ local/
 | docs repo | `git daemon` with a bare repo |
 | GitOps + ArgoCD | `gitops-promote` applying an LLMInferenceService with kubectl |
 | approval sensor | `scripts/approve.sh` |
+| catalog PR on the platform repo (`gitops-promote --catalog`) | the run records it (output `catalog-change`); `scripts/promote-catalog.sh <wf>` opens the PR from the host |
 
 Local deviations from the base (applied by `render.py`, listed in its header):
 storage class, GPU semaphore key, PyPI mirror, CA-carrying skopeo/trivy images,
@@ -45,6 +47,20 @@ platform's `mini-platform/agentgateway-proxy`. The namespaces `model-onboarding`
 the platform's `model-serving` app (mini-platform-deployment); `setup.sh` checks
 for them and stops if they are missing. Weights are published to MinIO bucket
 `models` and streamed from there by vLLM.
+
+A run submitted with `-p catalog-name=<model>` (e.g. `qwen3.6-27b`, a `provider:
+KServe` entry of the platform's `catalog/models.yaml`) ends with `promote-catalog`:
+the change that points that entry at the new prod release. The cluster has no
+GitHub credentials, so the PR comes from the host, once the run has succeeded:
+
+```bash
+local/scripts/promote-catalog.sh <workflow>
+```
+
+It works in a temporary worktree of `../mini-platform-deployment` (`DEPLOY_REPO`),
+changes only the entry's `deployment` and `servedModel`, regenerates with
+`gen-catalog.py` and opens the PR with `gh`. Clients move to the new release once
+it is merged and synced.
 
 Deploy and rollback now require `--transaction <workflow-name>`. Retries retain
 that transaction's first previous-release snapshot. A transaction with no previous

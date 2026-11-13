@@ -44,6 +44,7 @@ def test_default_inputs_and_long_trial_names(params):
     ("tune-n-trials", "-1"), ("slo-itl-p99-ms", "nan"),
     ("deploy-timeout", "0m"), ("parallelism", '{"tensor":0}'),
     ("tune-seed-config", '"not-an-object"'),
+    ("catalog-name", "Qwen 3"), ("catalog-name", "../models"), ("catalog-name", "x; id"),
 ])
 def test_invalid_inputs_are_rejected_before_identifiers(params, key, value):
     params[key] = value

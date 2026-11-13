@@ -81,7 +81,7 @@ flowchart TD
 - 所有 LLMInferenceService 都由 `scripts/render_llmisvc.py` 生成：调优 trial 和正式部署是同一份 spec，调出来的配置就是上线的配置。
 - 每个 serving 集群有一个 RWX 的编译缓存 PVC（`compile-cache-pvc`），同一集群的所有启动（trial 之间、跨 run）共享 torch.compile 结果。
 - **和平台是同一套架构**：没有自己的网关。KServe 给每个 LLMISVC 生成的路由挂在平台的 agentgateway 上（`hprd-gateway-ref` / `prod-gateway-ref`），pipeline 和其他项目一样带项目 key 过 OPA；只有 `deployments: true` 的项目（`model-onboarding`）能访问 `/<serving ns>/...` 这些部署路径，agent 的 key 一律不行。vLLM 的 key（`model-serving-key`）由网关代发，pipeline 不持有。namespace、MinIO bucket 和账号、上面这些 Secret 都由平台（`mini-platform-deployment` 的 `model-serving` app，Vault → VSO）提供。
-- 上线给客户端用：在平台 `catalog/models.yaml` 里加或改一条 `provider: KServe` 的模型（`deployment: model-prod/<slug>`，`servedModel: <model-id>`），网关把逻辑模型名改写成 vLLM 的 served name。
+- 上线给客户端用：平台 `catalog/models.yaml` 里一条 `provider: KServe` 的模型（`deployment: model-prod/<slug>`，`servedModel: <model-id>`），网关把逻辑模型名改写成 vLLM 的 served name。提交时带 `catalog-name`，prod smoke test 通过后 `promote-catalog` 就把这条改成新版本（向平台仓库提 PR，平台合并后客户端才切过去）；新模型第一次进 catalog（placement、价格）仍由平台手工加。
 
 ---
 
@@ -339,6 +339,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `parallelism` | `{"tensor": 1}` | LLMISVC `spec.parallelism`；pipeline > 1 或 data > dataLocal 时生成多机 worker |
 | `hprd-gateway-url` / `prod-gateway-url` | — | 平台 agentgateway 的地址（本地都是 `http://agentgateway-proxy.mini-platform.svc.cluster.local`） |
 | `hprd-namespace` / `prod-namespace` | `model-hprd` / `model-prod` | |
+| `catalog-name` | `""` | 这个版本对客户端提供的平台 catalog 模型名（如 `qwen3.6-27b`）；空 = 不改 catalog |
 | `hprd-gateway-ref` / `prod-gateway-ref` | `""` | KServe 路由挂到哪个 Gateway，`namespace/name`（本地 `mini-platform/agentgateway-proxy`）；空 = KServe 默认 gateway |
 | `weights-pvc-rw` | `model-weights-rw` | 工具集群的工作卷：下载、扫描 |
 | `weights-bucket` / `weights-s3-endpoint` | `models` / `http://minio.internal:9000` | 权重发布到哪里、serving 从哪里读 |
@@ -384,7 +385,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] 所有工具镜像镜像到内部仓库，替换成 `@sha256:` 引用；配置准入策略
 - [ ] 实现审批 sensor（Argo Events）：写入 `approval-<workflow>-<gate>` ConfigMap → resume `wait` 节点；校验四眼原则
 - [ ] RBAC：只有 sensor 的 service account 能 resume workflow
-- [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --transaction WORKFLOW --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback --transaction WORKFLOW`。每个 transaction 在首次部署前记录上一版本（或没有上一版本），重试保留该记录；部署失败和 smoke test 失败都走同一 transaction 的回滚。gitops-cli 镜像需要 python3
+- [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --transaction WORKFLOW --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback --transaction WORKFLOW`。每个 transaction 在首次部署前记录上一版本（或没有上一版本），重试保留该记录；部署失败和 smoke test 失败都走同一 transaction 的回滚；`--env prod --catalog MODEL --served-model ID --transaction WORKFLOW --out FILE`：向平台部署仓库提 PR，把 catalog 里 MODEL 的 `deployment`、`servedModel` 指向这个版本，变更记录写到 FILE（本地只写记录，PR 由 `local/scripts/promote-catalog.sh` 在宿主机上开）。gitops-cli 镜像需要 python3
 - [ ] 每个 serving 集群：KServe（LLMInferenceService）、RWX 编译缓存 PVC；平台提供 namespace、agentgateway（打开 inference extension，listener 放行 serving namespace）、Secret `model-weights-s3` 和 `model-serving-key`
 - [ ] 平台：项目 `model-onboarding`（`deployments: true`），其 key 下发到 Secret `gateway-key`；MinIO `models` bucket（versioning + object locking）和两个账号
 - [ ] 工具集群：工作卷的读写 PV/PVC；HPRD 调优用的 kubeconfig（只授予 HPRD namespace 里 llminferenceservices 和 pods 的权限）放进 Secret `hprd-tune-kubeconfig`

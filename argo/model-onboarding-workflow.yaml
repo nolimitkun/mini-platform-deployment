@@ -86,6 +86,12 @@ spec:
         value: ""
       - name: prod-gateway-ref
         value: ""
+      # The platform's catalog model (catalog/models.yaml) this release serves to clients,
+      # e.g. "qwen3.6-27b". Once prod is smoke-tested, promote-catalog asks for that entry
+      # to point at the release (deployment, servedModel). "" = no catalog change: the
+      # release is reachable only by its deployment path until someone adds it.
+      - name: catalog-name
+        value: ""
       # Recorded in the tuning cache key: the gateway / scheduler path is part of what is measured.
       - name: serving-stack
         value: "kserve-v0.21.0"
@@ -459,6 +465,11 @@ spec:
                 - {name: security,     from: "{{tasks.eval-security.outputs.artifacts.garak}}"}
                 - {name: intelligence, from: "{{tasks.eval-intelligence.outputs.artifacts.lm-eval}}"}
                 - {name: perf,         from: "{{tasks.bench-perf.outputs.artifacts.bench}}"}
+          # --- clients get the release by its catalog name: a PR on the platform repo ---
+          - name: promote-catalog
+            template: gitops-catalog
+            depends: "mark-prod"
+            when: "'{{workflow.parameters.catalog-name}}' != ''"
 
     # ======================= exit handler =======================
     # Success: notify. Failure, gate rejection or deadline: notify with the reason,
@@ -554,6 +565,31 @@ spec:
             value: '{{workflow.name}}'
           - name: OUT_WEIGHTS_PATH
             value: '{{workflow.outputs.parameters.weights-path}}'
+    # Points the platform catalog entry catalog-name at the prod release (deployment
+    # <prod-namespace>/<slug>, servedModel = model-id). The real gitops-promote opens that
+    # PR on the platform deployment repo, whose owners merge it; until then clients keep
+    # the previous release. The change record is the workflow output catalog-change.
+    - name: gitops-catalog
+      retryStrategy: {limit: 3, retryPolicy: Always}
+      container:
+        image: registry.internal/tools/gitops-cli:latest
+        command: [sh, -c]
+        args:
+          - |
+            gitops-promote --env prod --name "${OUT_MODEL_SLUG}" --transaction "${RUN_NAME}" \
+              --catalog "${WF_CATALOG_NAME}" --served-model "${OUT_MODEL_ID}" --out /tmp/catalog-change.json
+        env:
+          - name: RUN_NAME
+            value: '{{workflow.name}}'
+          - name: OUT_MODEL_ID
+            value: '{{workflow.outputs.parameters.model-id}}'
+          - name: OUT_MODEL_SLUG
+            value: '{{workflow.outputs.parameters.model-slug}}'
+          - name: WF_CATALOG_NAME
+            value: '{{workflow.parameters.catalog-name}}'
+      outputs:
+        parameters:
+          - {name: catalog-change, valueFrom: {path: /tmp/catalog-change.json}, globalName: catalog-change}
     - name: gitops-rollback
       inputs:
         parameters: [{name: env}]
@@ -618,6 +654,8 @@ spec:
           value: '{{workflow.parameters.hprd-gateway-ref}}'
         - name: WF_PROD_GATEWAY_REF
           value: '{{workflow.parameters.prod-gateway-ref}}'
+        - name: WF_CATALOG_NAME
+          value: '{{workflow.parameters.catalog-name}}'
         - name: WF_SERVING_STACK
           value: '{{workflow.parameters.serving-stack}}'
         - name: WF_WEIGHTS_PVC_RW

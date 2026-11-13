@@ -96,7 +96,7 @@ def test_invalid_image_lock_fails_before_rendering(tmp_path, mapping):
 
 
 @pytest.mark.parametrize("script,args", [
-    ("teardown.sh", []),
+    ("teardown.sh", []), ("promote-catalog.sh", ["wf"]),
 ])
 def test_destructive_local_scripts_refuse_another_cluster(tmp_path, script, args):
     binary = tmp_path / "kubectl"

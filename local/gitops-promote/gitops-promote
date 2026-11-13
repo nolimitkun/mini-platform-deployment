@@ -10,6 +10,14 @@ Contract (from argo/model-onboarding-workflow.yaml):
   deploy    --env E --name SLUG --transaction WORKFLOW --manifest FILE --wait-healthy --timeout 45m
   remove    --env E --name SLUG --remove --if-exists [--wait-healthy --timeout]
   rollback  --env E --name SLUG --transaction WORKFLOW --rollback [--wait-healthy --timeout]
+  catalog   --env prod --name SLUG --transaction WORKFLOW --catalog MODEL --served-model ID --out FILE
+
+catalog: points the platform's model catalog entry MODEL (catalog/models.yaml in the
+platform deployment repo) at the release: deployment <namespace>/SLUG, servedModel ID.
+The real tool opens that PR on the platform repo, which its owners merge. Locally the
+pipeline holds no GitHub credentials: this only checks the release exists and writes the
+change record to FILE (the workflow's catalog-change output), and
+local/scripts/promote-catalog.sh opens the PR from the host.
 
 "Rolled out" never means the LLMInferenceService Ready condition (with maxUnavailable 1
 it is True while 0 pods are ready, see render_llmisvc.py): every workload pod must run
@@ -121,6 +129,13 @@ def save_previous(ns: str, name: str, transaction: str):
     kubectl("apply", "-f", "-", input=json.dumps(cm))
 
 
+def catalog_change(ns: str, name: str, model: str, served: str, transaction: str) -> dict:
+    if get_object(ns, KIND, name) is None:
+        sys.exit(f"{ns}/{name} does not exist: refusing to point catalog model {model} at it")
+    return {"catalog": model, "deployment": f"{ns}/{name}", "servedModel": served,
+            "transaction": transaction}
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--env", required=True, choices=["hprd", "prod"])
@@ -130,6 +145,9 @@ def main():
     p.add_argument("--remove", action="store_true")
     p.add_argument("--if-exists", action="store_true")
     p.add_argument("--rollback", action="store_true")
+    p.add_argument("--catalog", help="catalog model name to point at this release")
+    p.add_argument("--served-model", help="the name vLLM serves (with --catalog)")
+    p.add_argument("--out", help="where to write the catalog change record (with --catalog)")
     p.add_argument("--wait-healthy", action="store_true")
     p.add_argument("--timeout", default="45m")
     a = p.parse_args()
@@ -142,7 +160,16 @@ def main():
         return
 
     if not a.transaction:
-        p.error("--transaction is required to deploy or roll back")
+        p.error("--transaction is required to deploy, roll back or change the catalog")
+    if a.catalog:
+        if a.env != "prod" or not a.served_model or not a.out:
+            p.error("--catalog needs --env prod, --served-model and --out")
+        change = catalog_change(ns, a.name, a.catalog, a.served_model, a.transaction)
+        Path(a.out).write_text(json.dumps(change, sort_keys=True))
+        print(f"catalog change: {json.dumps(change, sort_keys=True)}", flush=True)
+        print("local: open the platform PR from the host with "
+              f"local/scripts/promote-catalog.sh {a.transaction}", flush=True)
+        return
     if a.rollback:
         prev = get_object(ns, "configmap", f"{a.name}-previous-release")
         if prev is None:
