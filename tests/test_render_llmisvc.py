@@ -79,11 +79,55 @@ def test_parallelism_validated(bad):
         render(parallelism=bad)
 
 
-def test_refuses_tag_and_non_nas_weights():
+def test_refuses_tag_and_unknown_weight_sources():
     with pytest.raises(ValueError, match="digest"):
         render(image="registry.internal/runtimes/vllm-openai:v0.31.0")
-    with pytest.raises(ValueError, match="pvc://"):
-        render(weights_uri="s3://model-store/models/x")
+    for uri in ("hf://org/m", "oci://registry/m:1", "/mnt/models"):
+        with pytest.raises(ValueError, match="weight store"):
+            render(weights_uri=uri)
+
+
+S3 = "s3://models/org--m/" + "0" * 40
+EP = "http://minio.internal:9000"
+
+
+def test_s3_weights_stream_from_the_store():
+    o = render(weights_uri=S3, s3_endpoint=EP, api_key_secret="model-serving-key",
+               gateway_ref="mini-platform/agentgateway-proxy")
+    s, c, e = o["spec"], main(o), env(o)
+    assert s["model"]["uri"] == S3 and s["storageInitializer"] == {"enabled": False}
+    assert s["router"]["gateway"] == {"refs": [{"name": "agentgateway-proxy", "namespace": "mini-platform"}]}
+    # its own serve line (the preset serves /mnt/models), values only through env vars
+    assert c["command"][:2] == ["/bin/bash", "-c"] and "$ONBOARDING_MODEL_URI" in c["command"][2]
+    assert S3 not in c["command"][2] and "org/m" not in c["command"][2]
+    assert e["ONBOARDING_MODEL_URI"] == S3 and e["ONBOARDING_SERVED_NAME"] == "org/m@" + "0" * 40
+    assert e["AWS_ENDPOINT_URL"] == EP and e["RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING"] == "0"
+    assert c["envFrom"] == [{"secretRef": {"name": "model-weights-s3"}}]
+    assert e["VLLM_API_KEY"] == {"secretKeyRef": {"name": "model-serving-key", "key": "key"}}
+    # NAS mode keeps the preset's command and the storage defaults
+    n = render()
+    assert "command" not in main(n) and "storageInitializer" not in n["spec"]
+
+
+def test_s3_serve_line_runs_the_values_as_data(tmp_path):
+    import subprocess
+    cmd = rl.S3_SERVE.replace("exec vllm", "exec printf '%s\\n' vllm")
+    out = subprocess.run(["/bin/bash", "-c", cmd], capture_output=True, text=True, env={
+        "PATH": "/usr/bin:/bin", "ONBOARDING_MODEL_URI": "s3://b/a b", "ONBOARDING_SERVED_NAME": "o/m@1",
+        "ONBOARDING_TP": "2", "VLLM_ADDITIONAL_ARGS": shlex.join(["--x", "y; touch " + str(tmp_path / "p")])})
+    assert out.stdout.split("\n")[:3] == ["vllm", "serve", "s3://b/a b"]
+    assert "y; touch " + str(tmp_path / "p") in out.stdout.split("\n")
+    assert not (tmp_path / "p").exists()
+
+
+@pytest.mark.parametrize("kw,match", [
+    ({"load_format": "safetensors"}, "runai_streamer"),
+    ({"s3_endpoint": ""}, "endpoint"),
+    ({"parallelism": {"tensor": 8, "pipeline": 2}}, "single-node"),
+])
+def test_s3_weights_preconditions(kw, match):
+    with pytest.raises(ValueError, match=match):
+        render(**{"weights_uri": S3, "s3_endpoint": EP, **kw})
 
 
 def test_trial_forces_rollout_and_is_annotated():

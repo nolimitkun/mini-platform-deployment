@@ -7,16 +7,17 @@ own cluster), opens a PR and waits for Argo CD to report it rolled out. Locally 
 "clusters" are namespaces of one minikube, so the manifest is applied with kubectl.
 
 Contract (from argo/model-onboarding-workflow.yaml):
-  deploy    --env E --name SLUG --manifest FILE --wait-healthy --timeout 45m
+  deploy    --env E --name SLUG --transaction WORKFLOW --manifest FILE --wait-healthy --timeout 45m
   remove    --env E --name SLUG --remove --if-exists [--wait-healthy --timeout]
-  rollback  --env E --name SLUG --rollback [--wait-healthy --timeout]
+  rollback  --env E --name SLUG --transaction WORKFLOW --rollback [--wait-healthy --timeout]
 
 "Rolled out" never means the LLMInferenceService Ready condition (with maxUnavailable 1
 it is True while 0 pods are ready, see render_llmisvc.py): every workload pod must run
 the manifest's spec hash and be Ready.
 
-Rollback: the previous release's manifest is kept in ConfigMap <name>-previous-release
-(the local equivalent of the previous commit); no previous release = remove.
+Rollback: the previous release's manifest is saved once per transaction in ConfigMap
+<name>-previous-release. Retries keep that snapshot. An explicit no-previous-release
+record permits removal; missing snapshots or mismatched transactions do not.
 
 Single-GPU node (LOCAL_SINGLE_GPU=1): deploying prod first removes the HPRD candidate
 and the tuning trial of the same model, since they cannot hold the one GPU together.
@@ -46,8 +47,15 @@ def seconds(t: str) -> int:
     return int(t[:-1]) * unit[t[-1]] if t[-1] in unit else int(t)
 
 
+def get_object(ns: str, kind: str, name: str):
+    # --ignore-not-found returns empty output only for NotFound. Authorization,
+    # connection and other API errors still raise, before any destructive action.
+    result = kubectl("-n", ns, "get", kind, name, "--ignore-not-found", "-o", "json", capture=True)
+    return json.loads(result.stdout) if result.stdout.strip() else None
+
+
 def exists(ns: str, name: str) -> bool:
-    return kubectl("-n", ns, "get", KIND, name, check=False, capture=True).returncode == 0
+    return get_object(ns, KIND, name) is not None
 
 
 def wait_rolled_out(ns: str, obj: dict, timeout: int):
@@ -76,24 +84,40 @@ def remove(ns: str, name: str, timeout: int):
             f"--timeout={timeout}s", check=False)
 
 
-def save_previous(ns: str, name: str):
-    cur = kubectl("-n", ns, "get", KIND, name, "-o", "json", check=False, capture=True)
-    if cur.returncode != 0:
+def snapshot_data(cm: dict, transaction: str) -> dict:
+    data = cm.get("data", {})
+    if data.get("transaction") != transaction:
+        sys.exit("rollback snapshot belongs to a different promotion transaction")
+    if data.get("previous-present") not in ("true", "false"):
+        sys.exit("rollback snapshot has no valid previous-release marker")
+    if data["previous-present"] == "true" and not data.get("manifest"):
+        sys.exit("rollback snapshot is missing its previous-release manifest")
+    return data
+
+
+def save_previous(ns: str, name: str, transaction: str):
+    existing = get_object(ns, "configmap", f"{name}-previous-release")
+    if existing and existing.get("data", {}).get("transaction") == transaction:
+        snapshot_data(existing, transaction)
+        print(f"keeping previous release snapshot for transaction {transaction}", flush=True)
         return
-    o = json.loads(cur.stdout)
-    prev = {"apiVersion": o["apiVersion"], "kind": o["kind"],
-            "metadata": {k: o["metadata"][k] for k in ("name", "namespace", "labels", "annotations")
-                         if k in o["metadata"]},
-            "spec": o["spec"]}
-    ann = prev["metadata"].get("annotations", {})
-    ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
-    # submit.sh scaled prod to 0 for the run (single GPU): keep the real replica count
-    scaled_from = ann.pop("onboarding.local/scaled-down-from", None)
-    if scaled_from is not None:
-        prev["spec"]["replicas"] = int(scaled_from)
+    o = get_object(ns, KIND, name)
+    data = {"transaction": transaction, "previous-present": "false"}
+    if o is not None:
+        prev = {"apiVersion": o["apiVersion"], "kind": o["kind"],
+                "metadata": {k: o["metadata"][k] for k in ("name", "namespace", "labels", "annotations")
+                             if k in o["metadata"]},
+                "spec": o["spec"]}
+        ann = prev["metadata"].get("annotations", {})
+        ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+        # submit.sh scales prod down on the single-GPU node. Preserve its real count.
+        scaled_from = ann.pop("onboarding.local/scaled-down-from", None)
+        if scaled_from is not None:
+            prev["spec"]["replicas"] = int(scaled_from)
+        data.update({"previous-present": "true", "manifest": json.dumps(prev)})
     cm = {"apiVersion": "v1", "kind": "ConfigMap",
           "metadata": {"name": f"{name}-previous-release", "namespace": ns},
-          "data": {"manifest": json.dumps(prev)}}
+          "data": data}
     kubectl("apply", "-f", "-", input=json.dumps(cm))
 
 
@@ -101,6 +125,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--env", required=True, choices=["hprd", "prod"])
     p.add_argument("--name", required=True)
+    p.add_argument("--transaction", help="workflow name; identifies one retryable promotion")
     p.add_argument("--manifest")
     p.add_argument("--remove", action="store_true")
     p.add_argument("--if-exists", action="store_true")
@@ -116,14 +141,18 @@ def main():
         remove(ns, a.name, timeout)
         return
 
+    if not a.transaction:
+        p.error("--transaction is required to deploy or roll back")
     if a.rollback:
-        prev = kubectl("-n", ns, "get", "configmap", f"{a.name}-previous-release",
-                       "-o", "jsonpath={.data.manifest}", check=False, capture=True)
-        if prev.returncode != 0 or not prev.stdout:
-            print(f"no previous release of {ns}/{a.name}: removing it", flush=True)
+        prev = get_object(ns, "configmap", f"{a.name}-previous-release")
+        if prev is None:
+            sys.exit(f"no rollback snapshot for {ns}/{a.name}: refusing to change the release")
+        data = snapshot_data(prev, a.transaction)
+        if data["previous-present"] == "false":
+            print(f"transaction {a.transaction} had no previous release of {ns}/{a.name}: removing it", flush=True)
             remove(ns, a.name, timeout)
             return
-        obj = json.loads(prev.stdout)
+        obj = json.loads(data["manifest"])
     else:
         if not a.manifest:
             sys.exit("--manifest is required to deploy")
@@ -135,11 +164,11 @@ def main():
         image = obj["spec"]["template"]["containers"][0]["image"]
         if "@sha256:" not in image:
             sys.exit(f"refusing to deploy an image not pinned by digest: {image}")
+        save_previous(ns, a.name, a.transaction)
         if a.env == "prod" and os.environ.get("LOCAL_SINGLE_GPU") == "1":
             print("single-GPU node: removing the HPRD candidate before deploying prod", flush=True)
             remove("model-hprd", a.name, timeout)
             remove("model-hprd", f"{a.name}-tune", timeout)
-        save_previous(ns, a.name)
 
     kubectl("apply", "-f", "-", input=json.dumps(obj))
     if a.wait_healthy:

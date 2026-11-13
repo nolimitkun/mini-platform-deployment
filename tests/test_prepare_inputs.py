@@ -1,0 +1,66 @@
+"""Untrusted workflow inputs cannot become executable code or resource paths."""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from prepare_inputs import identifiers, validate_inputs
+
+
+@pytest.fixture
+def params():
+    wf = yaml.safe_load((ROOT / "argo/model-onboarding-workflow.yaml").read_text())
+    values = {p["name"]: str(p["value"]) for p in wf["spec"]["arguments"]["parameters"] if "value" in p}
+    return {**values, "hf-repo": "org/model", "hf-revision": "a" * 40, "vllm-version": "v0.31.0",
+            "baseline-class": "m"}
+
+
+def test_default_inputs_and_long_trial_names(params):
+    params["hf-repo"] = "mistralai/" + "Model-" + "x" * 80
+    out = identifiers(params)
+    assert len(out["model-slug"] + "-tune") <= 63
+    assert out["weights-uri"].startswith("s3://models/mistralai--model-")
+    assert out["weights-path"] == "models/" + out["weights-uri"].removeprefix("s3://models/")
+    assert out["tune-url"] == out["hprd-url"] + "-tune"
+
+
+@pytest.mark.parametrize("key,value", [
+    ("hf-repo", 'org/model"; __import__("os").system("id"); x="'),
+    ("hf-repo", "../../escape"), ("hf-revision", "main"),
+    ("hprd-namespace", "default; id"), ("hprd-gateway-url", "file:///etc/passwd"),
+    ("prod-gateway-url", "https://user:pass@example.test"),
+    ("weights-s3-endpoint", "file:///etc"), ("weights-bucket", "../x"),
+    ("vllm-image", "docker.io/vllm/vllm-openai:latest"), ("vllm-image", "x/y; id"),
+    ("vllm-image", "vllm-openai"),
+    ("baseline-class", ""), ("baseline-class", "M"), ("baseline-class", "../current"),
+    ("traffic-profile", "../../escape"), ("tune-cache", "anything"),
+    ("allow-remote-code", "TRUE"), ("tune-max-concurrency", "0"),
+    ("tune-n-trials", "-1"), ("slo-itl-p99-ms", "nan"),
+    ("deploy-timeout", "0m"), ("parallelism", '{"tensor":0}'),
+    ("tune-seed-config", '"not-an-object"'),
+])
+def test_invalid_inputs_are_rejected_before_identifiers(params, key, value):
+    params[key] = value
+    with pytest.raises((ValueError, TypeError)):
+        identifiers(params)
+
+
+def test_quotes_in_structured_data_remain_data(params):
+    params["tune-seed-config"] = json.dumps({"note": "it's data; $(id) `id`"})
+    assert validate_inputs(params) == params
+
+
+def test_real_prepare_command_does_not_execute_parameter(params, tmp_path):
+    marker = tmp_path / "executed"
+    params["hf-repo"] = f'org/model", "{"a" * 40}"; __import__("pathlib").Path("{marker}").touch(); repo, rev = "org/model'
+    env = {**os.environ, **{"WF_" + k.upper().replace("-", "_"): v for k, v in params.items()}}
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/prepare_inputs.py")],
+                            env=env, text=True, capture_output=True)
+    assert result.returncode != 0 and "invalid workflow inputs" in result.stderr
+    assert not marker.exists()

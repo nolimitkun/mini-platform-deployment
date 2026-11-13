@@ -38,6 +38,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 PICKLE_EXT = {".bin", ".pt", ".pth", ".ckpt", ".pkl", ".pickle"}
+# Formats ModelScan supports in addition to the pickle formats above. A scan
+# with exit 3 is expected for safetensors, but not for one of these files.
+MODELSCAN_EXT = PICKLE_EXT | {".h5", ".keras", ".pb", ".npy", ".joblib", ".dill", ".dat", ".data"}
 ALLOWED_EXT = {".safetensors", ".json", ".txt", ".model", ".tiktoken", ".md",
                ".jinja", ".gitattributes", ".py"}          # .py handled by the remote-code rule
 ALLOWED_NAMES = {"LICENSE", "LICENSE.txt", "LICENSE.md", "NOTICE", "USE_POLICY.md",
@@ -120,6 +123,9 @@ def scan(a):
     # 1. integrity: files are exactly what was downloaded and verified against HF
     #    (hashed in parallel: hashlib releases the GIL, one stream per core)
     sums = read_sums(model_dir)
+    actual_names = {rel[p] for p in files if rel[p] != "SHA256SUMS"}
+    for name in sorted(set(sums) - actual_names):
+        block.append(f"integrity: {name} in SHA256SUMS but missing from model directory")
     listed = [p for p in files if rel[p] != "SHA256SUMS" and rel[p] in sums]
     for p in files:
         if rel[p] != "SHA256SUMS" and rel[p] not in sums:
@@ -187,18 +193,43 @@ def scan(a):
 
     # 8. modelscan (pickle opcodes, Keras lambdas...) — still useful when pickle allowed
     ms_out = out / "modelscan.json"
+    ms_out.unlink(missing_ok=True)  # a previous report cannot establish this scan's result
+    ms_code = None
     try:
-        subprocess.run(["modelscan", "-p", str(model_dir), "-r", "json", "-o", str(ms_out)], check=False)
-    except FileNotFoundError:
-        pass  # reported below as a blocking finding
+        ms_code = subprocess.run(
+            ["modelscan", "-p", str(model_dir), "-r", "json", "-o", str(ms_out)],
+            check=False).returncode
+    except OSError as e:
+        block.append(f"modelscan execution failed: {e}")
+    if ms_code not in (None, 0, 1, 3):
+        block.append(f"modelscan execution failed with exit code {ms_code}")
     if ms_out.exists():
-        issues = json.loads(ms_out.read_text()).get("issues", [])
-        for i in issues:
-            sev = str(i.get("severity", "")).upper()
-            if sev in ("CRITICAL", "HIGH"):
-                block.append(f"modelscan {sev}: {i.get('description')}")
-            elif sev:
-                warn.append(f"modelscan {sev}: {i.get('description')}")
+        try:
+            report = json.loads(ms_out.read_text())
+            issues, errors = report["issues"], report["errors"]
+            scanned = report["summary"]["scanned"]["total_scanned"]
+            if (not isinstance(issues, list) or not isinstance(errors, list)
+                    or type(scanned) is not int or scanned < 0):
+                raise ValueError("invalid issues/errors lists or scanned count")
+            for i in issues:
+                if not isinstance(i, dict) or i.get("severity") not in {"CRITICAL", "HIGH", "MEDIUM", "LOW"}:
+                    raise ValueError("invalid issue severity")
+            if errors:
+                block.append(f"modelscan scan errors: {errors}")
+            if ((ms_code == 0 and issues) or (ms_code == 1 and not issues)
+                    or (ms_code in (0, 1) and scanned == 0)
+                    or (ms_code == 3 and (scanned or issues))):
+                block.append("modelscan exit code does not match its report")
+            if ms_code == 3 and any(p.suffix in MODELSCAN_EXT for p in files):
+                block.append("modelscan did not scan supported serialized files")
+            for i in issues:
+                sev = i["severity"]
+                if sev in ("CRITICAL", "HIGH"):
+                    block.append(f"modelscan {sev}: {i.get('description')}")
+                else:
+                    warn.append(f"modelscan {sev}: {i.get('description')}")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            block.append(f"modelscan invalid report: {e}")
     else:
         block.append("modelscan did not produce a report")
 

@@ -1,0 +1,9 @@
+# Additions to the scanned vLLM client image; never reinstall vLLM or torch.
+# Include this file's checksum in cache/study identities when changing versions.
+optuna==4.5.0
+pandas==2.3.3
+datasets==4.1.1
+scipy==1.16.2
+matplotlib==3.10.7
+seaborn==0.13.2
+plotly==6.3.1

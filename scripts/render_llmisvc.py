@@ -11,6 +11,13 @@ LLMInferenceServiceConfig presets, which this spec is merged onto:
   - the preset runs `vllm serve /mnt/models --served-model-name <model.name> ...
     $VLLM_ADDITIONAL_ARGS`: extra vLLM flags go in that env var (shell-quoted, the
     preset evals the line);
+  - model.uri s3://<bucket>/<path> (the weight store, MinIO): the storage initializer is
+    turned off and vLLM streams the safetensors straight from S3 (--load-format
+    runai_streamer), with the serving namespace's read-only account. The preset's
+    command serves /mnt/models, so this mode runs its own `vllm serve <s3 uri>` line
+    (same served name, port and access-log flags; no TLS: KServe's EnableTLS must be
+    off, as the startup probe's scheme follows it). Single-node only: LWS workers run
+    the preset's multi-node command, which serves /mnt/models;
   - model.uri pvc://<claim>/<path> is mounted read-only at /mnt/models (subPath), no
     storage-initializer copy;
   - the preset sets runAsNonRoot: the vllm-openai image runs as root, so a UID is set;
@@ -32,6 +39,18 @@ import sys
 
 API_VERSION = "serving.kserve.io/v1alpha2"
 MODEL_MOUNT = "/mnt/models"
+# vLLM serves an object-store model only through the Run:ai streamer
+S3_LOAD_FORMATS = {"runai_streamer", "runai_streamer_sharded"}
+# `vllm serve` for s3:// weights, in place of the preset's (which serves /mnt/models).
+# Values come from env vars, never spliced in: VLLM_ADDITIONAL_ARGS is shell-quoted
+# (shlex.join) and eval'd, as the preset does.
+S3_SERVE = (
+    'eval "exec vllm serve \\"\\$ONBOARDING_MODEL_URI\\"'
+    ' --served-model-name \\"\\$ONBOARDING_SERVED_NAME\\"'
+    ' --port 8000 --disable-access-log-for-endpoints /health,/metrics,/ping'
+    ' --tensor-parallel-size \\"\\$ONBOARDING_TP\\"'
+    ' $VLLM_ADDITIONAL_ARGS"'
+)
 CACHE_MOUNT = "/vllm-cache"
 RUN_AS = 2000
 SPEC_ENV = "ONBOARDING_SPEC"
@@ -80,12 +99,22 @@ def render(*, model_id: str, name: str, namespace: str, image: str, weights_uri:
            vllm_config: dict, parallelism: dict, startup_timeout: int,
            load_format: str = "runai_streamer", compile_cache_pvc: str = "vllm-compile-cache",
            gateway_ref: str = "", api_key_secret: str = "", replicas: int = 1,
-           trial: str = "", labels: dict | None = None) -> dict:
+           trial: str = "", labels: dict | None = None,
+           s3_endpoint: str = "", s3_secret: str = "model-weights-s3") -> dict:
     if "@sha256:" not in image:
         raise ValueError(f"runtime image must be pinned by digest, got {image!r}")
-    if not weights_uri.startswith("pvc://"):
-        raise ValueError(f"weights must come from the shared NAS claim (pvc://...), got {weights_uri!r}")
+    s3 = weights_uri.startswith("s3://")
+    if not (s3 or weights_uri.startswith("pvc://")):
+        raise ValueError(f"weights must come from the weight store (s3://...) or the shared "
+                         f"NAS claim (pvc://...), got {weights_uri!r}")
     par = check_parallelism(parallelism)
+    if s3:
+        if load_format not in S3_LOAD_FORMATS:
+            raise ValueError(f"s3:// weights need --load-format runai_streamer, got {load_format!r}")
+        if not s3_endpoint:
+            raise ValueError("s3:// weights need the S3 endpoint of the weight store")
+        if is_multi_node(par):
+            raise ValueError("s3:// weights are single-node only (LWS workers serve /mnt/models)")
 
     args = []
     if load_format:
@@ -101,6 +130,17 @@ def render(*, model_id: str, name: str, namespace: str, image: str, weights_uri:
     if trial:
         # a new trial always rolls out, even with the same flags as the previous one
         env.append({"name": "ONBOARDING_TRIAL", "value": trial})
+    if s3:
+        env += [
+            {"name": "ONBOARDING_MODEL_URI", "value": weights_uri},
+            {"name": "ONBOARDING_SERVED_NAME", "value": model_id},
+            {"name": "ONBOARDING_TP", "value": str(par["tensor"])},
+            # the weight store is MinIO: path-style addressing, no instance metadata
+            {"name": "AWS_ENDPOINT_URL", "value": s3_endpoint},
+            {"name": "AWS_DEFAULT_REGION", "value": "us-east-1"},
+            {"name": "AWS_EC2_METADATA_DISABLED", "value": "true"},
+            {"name": "RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING", "value": "0"},
+        ]
 
     container = {
         "name": "main",
@@ -112,6 +152,10 @@ def render(*, model_id: str, name: str, namespace: str, image: str, weights_uri:
                          "failureThreshold": max(1, math.ceil(startup_timeout / 10))},
         "volumeMounts": [{"name": "vllm-cache", "mountPath": CACHE_MOUNT}],
     }
+    if s3:
+        container["command"] = ["/bin/bash", "-c", S3_SERVE]
+        # AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY of the read-only account
+        container["envFrom"] = [{"secretRef": {"name": s3_secret}}]
     pod = {"containers": [container],
            "volumes": [{"name": "vllm-cache", "persistentVolumeClaim": {"claimName": compile_cache_pvc}}]}
 
@@ -122,6 +166,7 @@ def render(*, model_id: str, name: str, namespace: str, image: str, weights_uri:
 
     spec = {
         "model": {"uri": weights_uri, "name": model_id},
+        **({"storageInitializer": {"enabled": False}} if s3 else {}),
         "replicas": replicas,
         "parallelism": par,
         "rolloutStrategy": {"maxSurge": 0, "maxUnavailable": 1},
@@ -203,6 +248,9 @@ def main():
     p.add_argument("--gateway-ref", default="", help="namespace/name; default gateway if empty")
     p.add_argument("--api-key-secret", default="")
     p.add_argument("--replicas", type=int, default=1)
+    p.add_argument("--s3-endpoint", default="", help="weight store endpoint, for s3:// weights")
+    p.add_argument("--s3-secret", default="model-weights-s3",
+                   help="Secret (serving namespace) with the weight store's read-only account")
     p.add_argument("--out", default="-")
     a = p.parse_args()
     try:
@@ -211,7 +259,7 @@ def main():
                      parallelism=json.loads(a.parallelism), startup_timeout=a.startup_timeout,
                      load_format=a.load_format, compile_cache_pvc=a.compile_cache_pvc,
                      gateway_ref=a.gateway_ref, api_key_secret=a.api_key_secret,
-                     replicas=a.replicas)
+                     replicas=a.replicas, s3_endpoint=a.s3_endpoint, s3_secret=a.s3_secret)
     except ValueError as e:
         sys.exit(f"render_llmisvc: {e}")
     text = json.dumps(obj, indent=2)          # JSON is valid YAML; kubectl reads both

@@ -4,7 +4,12 @@
 set -euo pipefail
 REPO="${HF_REPO:-Qwen/Qwen2.5-0.5B-Instruct}"
 REV="${HF_REVISION:-$(curl -fsS "https://huggingface.co/api/models/$REPO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')}"
-VLLM="${VLLM_VERSION:-v0.31.0}"
+VLLM="${VLLM_VERSION:-v0.32.0}"
+# The runtime repository: upstream, or the patched rebuild (local/scripts/build-runtime.sh)
+VLLM_IMAGE="${VLLM_IMAGE:-registry.internal/runtimes-patched/vllm-openai}"
+# Size class for the evaluation baselines (xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B,
+# total parameters before quantization); the 0.5B default is xs.
+BASELINE_CLASS="${BASELINE_CLASS:-xs}"
 # One GPU: tuning trials and the HPRD candidate need the GPU the prod release holds.
 # deploy-prod brings prod back (the rendered manifest has replicas: 1); a run that stops
 # earlier leaves prod at 0 until the next successful run or a manual scale.
@@ -18,7 +23,8 @@ for svc in $(kubectl -n model-prod get llminferenceservice -o name 2>/dev/null);
   kubectl -n model-prod patch "$svc" --type merge -p '{"spec":{"replicas":0}}'
 done
 argo submit -n model-onboarding --from workflowtemplate/model-onboarding \
-  -p hf-repo="$REPO" -p hf-revision="$REV" -p vllm-version="$VLLM" \
+  -p hf-repo="$REPO" -p hf-revision="$REV" -p vllm-version="$VLLM" -p vllm-image="$VLLM_IMAGE" \
+  -p baseline-class="$BASELINE_CLASS" \
   -p gpu-profile=rtx5090x1 -p traffic-profile=rag \
   -p license-allowlist="apache-2.0,mit" \
   -p lm-eval-tasks="ifeval,minerva_math500" \

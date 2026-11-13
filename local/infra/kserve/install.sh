@@ -3,16 +3,16 @@
 #
 # Same order and versions as KServe v0.21.0's own installer
 # (hack/setup/quick-install/llmisvc-full-install-helm.sh + kserve-deps.env), minus
-# its uninstall/reinstall paths and MetalLB (gateways are reached in-cluster).
-# Then one Gateway per simulated cluster: gw-hprd, gw-prod (namespace kserve).
+# its uninstall/reinstall paths, MetalLB and its gateway (Envoy Gateway + Envoy AI
+# Gateway): every LLMInferenceService attaches its route to the platform's
+# agentgateway (mini-platform/agentgateway-proxy, Gateway API inference extension
+# on), which also picks the pod through the InferencePool's endpoint picker.
 set -euo pipefail
 
 CERT_MANAGER_VERSION=v1.17.0
 GATEWAY_API_VERSION=v1.5.1
 GIE_VERSION=v1.5.0
 LLMD_ROUTER_VERSION=v0.10.0
-ENVOY_GATEWAY_VERSION=v1.8.1
-ENVOY_AI_GATEWAY_VERSION=v1.1.0
 LWS_VERSION=v0.8.0
 KSERVE_VERSION=v0.21.0
 KSERVE_NS=kserve
@@ -33,27 +33,6 @@ log "Inference extension CRDs (GIE $GIE_VERSION, llm-d-router $LLMD_ROUTER_VERSI
 kubectl apply --server-side -f "https://github.com/kubernetes-sigs/gateway-api-inference-extension/releases/download/$GIE_VERSION/v1-manifests.yaml"
 kubectl apply --server-side -f "https://github.com/llm-d/llm-d-router/releases/download/$LLMD_ROUTER_VERSION/manifests.yaml"
 crds inferencepools.inference.networking.k8s.io inferenceobjectives.llm-d.ai inferencemodelrewrites.llm-d.ai
-
-log "Envoy Gateway $ENVOY_GATEWAY_VERSION + Envoy AI Gateway $ENVOY_AI_GATEWAY_VERSION"
-# Envoy Gateway's own CRDs only (the Gateway API ones are installed above)
-helm show crds oci://docker.io/envoyproxy/gateway-helm --version "$ENVOY_GATEWAY_VERSION" \
-  | python3 -c 'import sys,yaml; sys.stdout.write(yaml.safe_dump_all([d for d in yaml.safe_load_all(sys.stdin) if d and d["spec"]["group"]=="gateway.envoyproxy.io"]))' \
-  | kubectl apply --server-side --force-conflicts -f -
-AIEG=https://raw.githubusercontent.com/envoyproxy/ai-gateway/$ENVOY_AI_GATEWAY_VERSION
-# No --wait here: with the InferencePool addon, Envoy Gateway cannot become ready until
-# the AI Gateway chart below grants it list/watch on inferencepools (that ClusterRole
-# ships in ai-gateway-helm, not in gateway-helm). Waited for after both are installed.
-helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm --version "$ENVOY_GATEWAY_VERSION" \
-  -n envoy-gateway-system --create-namespace --skip-crds \
-  -f "$AIEG/manifests/envoy-gateway-values.yaml" \
-  -f "$AIEG/examples/inference-pool/envoy-gateway-values-addon.yaml"
-helm upgrade -i aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm --version "$ENVOY_AI_GATEWAY_VERSION" \
-  -n envoy-ai-gateway-system --create-namespace
-helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm --version "$ENVOY_AI_GATEWAY_VERSION" \
-  -n envoy-ai-gateway-system --create-namespace
-kubectl -n envoy-gateway-system rollout restart deploy/envoy-gateway
-kubectl -n envoy-gateway-system rollout status deploy/envoy-gateway --timeout=300s
-kubectl -n envoy-ai-gateway-system wait --timeout=180s deployment/ai-gateway-controller --for=condition=Available
 
 log "LWS $LWS_VERSION"
 kubectl apply --server-side -f "https://github.com/kubernetes-sigs/lws/releases/download/$LWS_VERSION/manifests.yaml"
@@ -96,43 +75,4 @@ for attempt in 1 2 3; do
   sleep 15
 done
 
-log "GatewayClass + one Gateway per simulated cluster"
-# ClusterIP envoy Services: no LoadBalancer in minikube, and the pipeline reaches the
-# gateways from inside the cluster (a LoadBalancer Service never gets an address, so
-# the Gateways would never be Programmed).
-kubectl apply -f - <<EOF
-apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: EnvoyProxy
-metadata: {name: cluster-ip, namespace: envoy-gateway-system}
-spec:
-  provider:
-    type: Kubernetes
-    kubernetes:
-      envoyService: {type: ClusterIP}
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: GatewayClass
-metadata: {name: envoy}
-spec:
-  controllerName: gateway.envoyproxy.io/gatewayclass-controller
-  parametersRef:
-    group: gateway.envoyproxy.io
-    kind: EnvoyProxy
-    name: cluster-ip
-    namespace: envoy-gateway-system
-EOF
-for gw in gw-hprd gw-prod; do
-  kubectl apply -f - <<EOF
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
-metadata: {name: $gw, namespace: $KSERVE_NS}
-spec:
-  gatewayClassName: envoy
-  listeners:
-    - {name: http, protocol: HTTP, port: 80, allowedRoutes: {namespaces: {from: All}}}
-  infrastructure:
-    labels: {serving.kserve.io/gateway: $gw}
-EOF
-done
-kubectl -n "$KSERVE_NS" wait --for=condition=Programmed gateway/gw-hprd gateway/gw-prod --timeout=300s
 log "done"

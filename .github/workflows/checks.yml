@@ -1,0 +1,26 @@
+name: Project checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.4
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pytest -q
+      - name: Render deployment manifests
+        run: kubectl kustomize . > /tmp/onboarding.yaml
+      - name: Check shell syntax and whitespace
+        run: |
+          for script in local/scripts/*.sh local/infra/kserve/install.sh; do
+            bash -n "$script"
+          done
+          git diff --check

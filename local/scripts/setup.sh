@@ -4,8 +4,12 @@
 #
 #   local/scripts/setup.sh [--skip-images]
 #
-# Prerequisites: minikube profile mini-platform running, the platform GPU freed
-# (local/scripts/platform-gpu.sh free), kubectl context = mini-platform.
+# Prerequisites: minikube profile mini-platform running with the platform deployed
+# (mini-platform-deployment), including its model-serving app: the namespaces
+# model-onboarding / model-hprd / model-prod, the weight store's buckets and accounts,
+# and the pipeline's credentials there come from it. The platform GPU freed
+# (local/scripts/platform-gpu.sh free) while the platform vLLM still holds it;
+# kubectl context = mini-platform.
 set -euo pipefail
 
 PROFILE=mini-platform
@@ -40,7 +44,15 @@ for host in registry.internal model-registry.internal; do
 done
 
 # ------------------------------------------------------------------ 2. namespaces, RBAC, infra
-log "Namespaces, RBAC and stand-in services"
+log "Platform credentials, RBAC and stand-in services"
+# From the platform (Vault -> VSO): the pipeline's gateway key and MinIO account, and in
+# each serving namespace the weight store's read-only account and the vLLM key.
+for ns_secret in "$WF_NS/gateway-key" "$WF_NS/s3-creds" \
+                 model-hprd/model-weights-s3 model-hprd/model-serving-key \
+                 model-prod/model-weights-s3 model-prod/model-serving-key; do
+  kubectl -n "${ns_secret%%/*}" get secret "${ns_secret#*/}" >/dev/null 2>&1 \
+    || { echo "missing Secret $ns_secret: deploy the platform's model-serving app first" >&2; exit 1; }
+done
 kubectl create namespace "$INFRA_NS" --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f "$LOCAL/infra/onboarding-rbac.yaml"
 kubectl -n "$INFRA_NS" create secret tls registry-tls \
@@ -54,9 +66,9 @@ kubectl apply -k "$LOCAL/infra/model-registry-ui"
 kubectl apply -f "$LOCAL/infra/approval-rbac.yaml" -f "$LOCAL/infra/argo-server-readonly.yaml"
 
 # ------------------------------------------------------------------ 2b. serving stack + NAS
-log "KServe LLMInferenceService stack (gateways gw-hprd / gw-prod)"
+log "KServe LLMInferenceService stack (routes on the platform's agentgateway)"
 "$LOCAL/infra/kserve/install.sh"
-log "Simulated NAS (hostPath) + compile caches"
+log "Work volume (hostPath) + compile caches"
 minikube -p "$PROFILE" ssh -- "sudo mkdir -p /data/onboarding/weights /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod && sudo chmod 0777 /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod"
 kubectl apply -f "$LOCAL/infra/weights-storage.yaml"
 log "Tuning credentials: kubeconfig of onboarding-tuner (HPRD namespace only)"
@@ -114,57 +126,66 @@ if ! $SKIP_IMAGES; then
   eval "$(minikube -p "$PROFILE" docker-env)"
   cp "$LOCAL/gitops-promote/gitops-promote" "$ROOT/scripts/render_llmisvc.py" "$LOCAL/images/gitops-cli/"
   for d in skopeo trivy model-page-publisher; do cp "$CA/ca.crt" "$LOCAL/images/$d/"; done
-  declare -A TAGS=([garak]=0.17.0 [lm-eval]=0.4.x [python]=3.12)
+  declare -A TAGS=([garak]=0.17.0 [lm-eval]=0.4.13 [python]=3.12)
+  IMAGE_LOCK_TMP="$(mktemp "$BUILD/tool-images.XXXXXX")"
+  printf '{}\n' > "$IMAGE_LOCK_TMP"
   for d in "$LOCAL"/images/*/; do
     name="$(basename "$d")"
     img="registry.internal/tools/$name:${TAGS[$name]:-latest}"
     # host network: bridge-network builds have no DNS inside the rootless minikube node
     docker build -q --network host -t "$img" "$d"
     docker push -q "$img"
+    # Inspect after push: RepoDigests is the registry manifest digest, not a local image ID.
+    docker image inspect "$img" --format '{{json .RepoDigests}}' \
+      | "$PY" -c 'import json,re,sys
+source, destination = sys.argv[1:]
+repo = source.rsplit(":", 1)[0]
+digests = json.load(sys.stdin) or []
+matches = [ref for ref in digests if re.fullmatch(re.escape(repo) + r"@sha256:[0-9a-f]{64}", ref)]
+if len(matches) != 1:
+    raise SystemExit(f"expected one pushed repo digest for {source}, got {matches}")
+with open(destination) as f:
+    lock = json.load(f)
+lock[source] = matches[0]
+with open(destination, "w") as f:
+    json.dump(lock, f, indent=2, sort_keys=True)
+    f.write("\n")' "$img" "$IMAGE_LOCK_TMP"
   done
+  mv "$IMAGE_LOCK_TMP" "$BUILD/tool-images.json"
   eval "$(minikube -p "$PROFILE" docker-env --unset)"
 fi
 
-# ------------------------------------------------------------------ 6. MinIO buckets + data
-log "MinIO buckets and test data"
-MINIO_USER="$(kubectl -n "$PLATFORM_NS" get secret minio-root-credentials -o jsonpath='{.data.rootUser}' | base64 -d)"
-MINIO_PASS="$(kubectl -n "$PLATFORM_NS" get secret minio-root-credentials -o jsonpath='{.data.rootPassword}' | base64 -d)"
+# ------------------------------------------------------------------ 6. test data
+# The buckets are the platform's (minio-values.yaml); the pipeline's own account writes.
+log "Test data -> s3://argo-artifacts"
+S3_USER="$(kubectl -n "$WF_NS" get secret s3-creds -o jsonpath='{.data.access-key}' | base64 -d)"
+S3_PASS="$(kubectl -n "$WF_NS" get secret s3-creds -o jsonpath='{.data.secret-key}' | base64 -d)"
 [[ -d "$LOCAL/data/out" ]] || python3 "$LOCAL/data/make_data.py"
 kubectl -n "$PLATFORM_NS" port-forward svc/minio 19000:9000 >/dev/null 2>&1 &
 PF=$!; trap 'kill $PF 2>/dev/null || true' EXIT
 sleep 3
-AWS_ACCESS_KEY_ID="$MINIO_USER" AWS_SECRET_ACCESS_KEY="$MINIO_PASS" "$PY" - "$LOCAL/data/out" <<'EOF'
+AWS_ACCESS_KEY_ID="$S3_USER" AWS_SECRET_ACCESS_KEY="$S3_PASS" "$PY" - "$LOCAL/data/out" <<'PYEOF'
 import sys, boto3
 from pathlib import Path
 s3 = boto3.client("s3", endpoint_url="http://127.0.0.1:19000", region_name="us-east-1")
-have = {b["Name"] for b in s3.list_buckets()["Buckets"]}
-for b in ("argo-artifacts", "model-store", "model-onboarding"):
-    if b not in have:
-        s3.create_bucket(Bucket=b)
 root = Path(sys.argv[1])
 for f in root.rglob("*"):
     if f.is_file():
         s3.upload_file(str(f), "argo-artifacts", str(f.relative_to(root)))
         print("uploaded", f.relative_to(root))
-EOF
+PYEOF
 kill $PF 2>/dev/null || true
 
 # ------------------------------------------------------------------ 7. secrets
-log "Secrets"
+# gateway-key, s3-creds, model-weights-s3 and model-serving-key come from the platform
+# (checked in 2.); these are the local stand-ins' own.
+log "Secrets of the local stand-ins"
 rand() { python3 -c 'import secrets; print(secrets.token_urlsafe(24))'; }
 secret() {  # ns name key=value...
   local ns=$1 name=$2; shift 2
   local args=(); for kv in "$@"; do args+=(--from-literal="$kv"); done
   kubectl -n "$ns" create secret generic "$name" "${args[@]}" --dry-run=client -o yaml | kubectl apply -f -
 }
-existing() { kubectl -n "$1" get secret "$2" -o jsonpath="{.data.$3}" 2>/dev/null | base64 -d || true; }
-HPRD_KEY="$(existing $WF_NS hprd-model-key key)"; HPRD_KEY="${HPRD_KEY:-$(rand)}"
-PROD_KEY="$(existing $WF_NS prod-model-key key)"; PROD_KEY="${PROD_KEY:-$(rand)}"
-for ns in "$WF_NS" model-hprd model-prod; do
-  secret "$ns" s3-creds access-key="$MINIO_USER" secret-key="$MINIO_PASS"
-  secret "$ns" hprd-model-key key="$HPRD_KEY"
-  secret "$ns" prod-model-key key="$PROD_KEY"
-done
 secret "$WF_NS" hf-token token=""          # public model; a fake token would make HF answer 401
 secret "$WF_NS" model-registry-token token="$(rand)"
 secret "$WF_NS" docs-repo url="git://docs-git.$INFRA_NS.svc.cluster.local/docs.git"

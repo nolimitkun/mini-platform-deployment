@@ -5,18 +5,9 @@
 # applies). Tuning trials use a separate identity, onboarding-tuner, confined to the
 # HPRD namespace: its kubeconfig (Secret hprd-tune-kubeconfig, made by setup.sh) is the
 # local stand-in for credentials to a remote HPRD cluster.
-apiVersion: v1
-kind: Namespace
-metadata: {name: model-onboarding}
----
-apiVersion: v1
-kind: Namespace
-metadata: {name: model-hprd}
----
-apiVersion: v1
-kind: Namespace
-metadata: {name: model-prod}
----
+# The three namespaces (model-onboarding, model-hprd, model-prod) belong to the
+# platform (mini-platform-deployment, minikube/gitops/model-serving), which also
+# puts the pipeline's credentials in them.
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: model-onboarding, namespace: model-onboarding}

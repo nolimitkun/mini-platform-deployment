@@ -8,6 +8,9 @@
 # The root app must be paused too: it renders the child Applications and would
 # otherwise put the vllm app's automated sync policy straight back.
 set -euo pipefail
+PROFILE=mini-platform
+[[ "$(kubectl config current-context)" == "$PROFILE" ]] \
+  || { echo "kubectl context is not $PROFILE; refusing GPU changes" >&2; exit 1; }
 ARGO_NS=argocd
 APPS=(mini-platform mini-platform-vllm)   # root app first
 PLATFORM_NS=mini-platform

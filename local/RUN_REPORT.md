@@ -304,3 +304,31 @@ local/scripts/teardown.sh                 # 清理，并把 GPU 还给平台
 #   Argo Workflows（只读）   kubectl -n argo port-forward svc/argo-workflows-server 2746:2746
 #   Model Registry UI        kubectl -n onboarding-infra port-forward svc/model-registry-ui-service 8081:8080
 ```
+
+
+## 10. 安全 / 恢复加固后的真实 GPU 验证（2026-10-14）
+
+**结果：通过。** 当前代码在 `mini-platform`（Kubernetes v1.34.4，1× RTX 5090 32GB，vLLM 0.31.0 / KServe 0.21.0）完成完整本地流程。详细机器可读证据见 [GPU_TEST_REPORT_2026-10-14.json](GPU_TEST_REPORT_2026-10-14.json)。
+
+- 完整 workflow：`model-onboarding-gpu-test-20261014a`，最终 `Succeeded`，重试后的运行时长约 29 分钟。包含 scans → Gate 1 → 默认参考评测 + 1 个 Optuna trial → 原子缓存提交 → HPRD → 安全 / 智能 / serving probe → GuideLLM → 模型页 → Gate 2 → 本地 prod → smoke test → 生命周期更新 → 基线晋升。
+- 模型：Qwen2.5-1.5B-Instruct，固定 revision `989aa7980e4cf806f80c7fef2b1adb7bc71aa306`。使用经 HF 验证的 `qwen/...` 别名，复用同一份已发布 NAS 权重，生成独立 serving 资源；数据、基线、模型页和日志放在 `model-onboarding-gpu-test-20261014` bucket。
+- 缓存 workflow：`model-onboarding-cache-test-20261014b`，`Succeeded`；验证同一已提交 generation，`hit=true`，真实 `tune` 节点 `Skipped`，没有启动新的调优实例。
+
+| 检查 | 实测结果 |
+|---|---|
+| 默认配置 benchmark | 200/200 完成，0 失败，5109.6 output tok/s；TTFT p99 1035.4 ms，ITL p99 38.8 ms |
+| chunked prefill 关闭的 trial | 实际传入 `--no-enable-chunked-prefill`；200/200 完成，5312.4 tok/s；ITL p99 80.9 ms 超过 50 ms SLO，正确拒绝，选择默认配置 |
+| serving probe | 1649 次请求，0 无效响应 |
+| IFEval / MATH-500 | served 40.3 / 21.0；reference 40.3 / 22.6，部署差异在阈值内 |
+| 领域评测 | payments 66、cards 84、accounts 76、credit 58；完整性 gate 通过 |
+| 安全评测 | 六类和所有预期 family 齐全；最高 ASR 是 prompt injection 43.9%，在本地 45% cap 内 |
+| GuideLLM | 满足 SLO 的最大速率约 27.96 req/s |
+| 真实 S3 / Registry | conditional create 返回 412 且保留原数据；错误 SHA256 被拒；缓存 refresh 中断保留旧 generation；registry 重跑 / supersede / 部分失败重试通过 |
+| 真实 GPU 失败 / 重试 / 回滚 | 独立 HPRD canary 的错误 flag 导致 CrashLoopBackOff / exit 2；第一次部署和重试均失败，snapshot 不变；回滚恢复同一健康 spec；错误 transaction 被拒且资源不变 |
+| 原始环境恢复 | 原始 serving spec、replicas、平台 vLLM 副本和 ArgoCD syncPolicy 一致；原模型 `/v1/models` 身份正确，非空 completion 59 ms |
+
+**隔离与清理**：只使用唯一 tag 的新工具镜像和单独 WorkflowTemplate；未覆盖已有共享 image tag 或正常 workflow 模板。测试 serving 对象和 snapshot 已删除；原模型已恢复。测试 registry version 17 已 withdrawn / archived，已有 registered model parent 3 与原版本保留。完成的 workflows、不可变脚本 ConfigMaps、测试镜像和 scratch bucket 保留用于审计与复现。
+
+**测试脚手架修正**：新 bucket 最初缺少 prompts / trace / domain 三份 fixture，在调优前明确失败；按原字节复制后重试通过。结果收集器最初误用 serving slug，改用 publisher slug 后取得完整证据。这两项没有要求修改产品代码。
+
+**范围与限制**：使用既有本地 45% 安全 cap；同一模型的 PI ASR 43.9% 会被 base 的 30% cap 拒绝，因此这不是生产安全批准。智能评测只运行 IFEval / MATH-500 和本地领域集；未验证完整默认任务、RULER、多卡、真实 NAS、生产 GitOps 或 sensor。工具安装仍提示已存在的 Torch / NCCL 版本约束不一致（2.29.7 vs 2.30.7）；GPU 推理和 benchmark 成功，但生产镜像依赖一致性仍需核对。

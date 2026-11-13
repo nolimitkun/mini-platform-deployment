@@ -1,9 +1,9 @@
-# Simulated NAS: one node directory shared by the three "clusters".
-#   tools cluster (model-onboarding): read-write  -> download, scan, publish (atomic rename)
-#   HPRD / prod clusters:             read-only   -> LLMInferenceService model.uri pvc://model-weights/...
+# The tools cluster's work volume (model-onboarding, read-write): download, scan, and
+# the verified copy the tools steps read tokenizers and configs from. Published
+# weights live in the platform's weight store (MinIO bucket models); the serving
+# namespaces stream them from there and mount nothing.
 # hostPath because NFS cannot be mounted from rootless docker (no NFS mounts in a user
-# namespace): this checks mount modes and permissions, not NAS throughput.
-# Real clusters: one NFS PV per cluster pointing at the same export, ROX on serving side.
+# namespace). Plus one torch.compile cache per serving "cluster".
 apiVersion: v1
 kind: PersistentVolume
 metadata: {name: onboarding-weights-rw}
@@ -22,46 +22,6 @@ spec:
   accessModes: [ReadWriteMany]
   storageClassName: ""
   volumeName: onboarding-weights-rw
-  resources: {requests: {storage: 200Gi}}
----
-apiVersion: v1
-kind: PersistentVolume
-metadata: {name: onboarding-weights-ro-hprd}
-spec:
-  capacity: {storage: 200Gi}
-  accessModes: [ReadOnlyMany]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: ""
-  claimRef: {namespace: model-hprd, name: model-weights}
-  hostPath: {path: /data/onboarding/weights, type: Directory}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: model-weights, namespace: model-hprd}
-spec:
-  accessModes: [ReadOnlyMany]
-  storageClassName: ""
-  volumeName: onboarding-weights-ro-hprd
-  resources: {requests: {storage: 200Gi}}
----
-apiVersion: v1
-kind: PersistentVolume
-metadata: {name: onboarding-weights-ro-prod}
-spec:
-  capacity: {storage: 200Gi}
-  accessModes: [ReadOnlyMany]
-  persistentVolumeReclaimPolicy: Retain
-  storageClassName: ""
-  claimRef: {namespace: model-prod, name: model-weights}
-  hostPath: {path: /data/onboarding/weights, type: Directory}
----
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: model-weights, namespace: model-prod}
-spec:
-  accessModes: [ReadOnlyMany]
-  storageClassName: ""
-  volumeName: onboarding-weights-ro-prod
   resources: {requests: {storage: 200Gi}}
 ---
 # torch.compile / CUDA graph cache, one per serving cluster, shared by every start there
