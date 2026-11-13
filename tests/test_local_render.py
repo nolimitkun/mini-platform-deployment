@@ -52,6 +52,8 @@ def test_overlay_pins_tool_images_and_keeps_runtime_parameter_images(monkeypatch
     for name in ("tune-vllm", "compat-check", "bench-upstream"):
         assert t[name]["container"]["image"] == "{{inputs.parameters.runtime-image}}"
     assert "--num-prompts 100 --out-dir /out" in t["tune-vllm"]["container"]["args"][0]
+    # the bench sweep stays at the local concurrency, so its backlog drains between phases
+    assert "--profile kind=sweep,max_concurrency=8,sweep_size=6 " in t["bench-perf"]["container"]["args"][0]
     # security caps: base 0.30 overall, capability-correlated categories apart
     sec = {x["name"]: x["value"] for x in t["eval-security"]["inputs"]["parameters"]}
     assert sec["max-asr-absolute"] == "0.45"

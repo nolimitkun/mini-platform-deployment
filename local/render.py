@@ -13,7 +13,8 @@ Local deviations (and why):
   5. eval-security max-asr-absolute 0.30 -> 0.45            (user decision: measured PI ASR 31-40%)
   6. smaller budgets: tune --n-trials 2 --num-prompts 100,
      garak: one probe per family, 1 generation, <= 40 prompts per probe, 256 tokens,
-     lm-eval --limit 40, GuideLLM --max-seconds 30            (the local run proves the flow:
+     lm-eval --limit 40, GuideLLM 30 s per phase, 6-point sweep at <= 8 concurrent
+                                                              (the local run proves the flow:
      under an hour for a 27B instead of 4+ hours; scores are noisier than production's)
   7. upstream-window-days 60 -> 365                          (vLLM CI has one 0.5B run, 2026-08)
   8. SLO 2 s / 50 ms at 64 concurrent -> 60 s / 1 s at 8       (one RTX 5090: the local run checks
@@ -46,6 +47,7 @@ GARAK_PROBES = ",".join([
 ])
 GARAK_PROMPT_CAP = 40
 LM_EVAL_LIMIT = 40
+LOCAL_CONCURRENCY = 8    # tuning and the bench sweep, one RTX 5090
 
 
 def sub(text: str, old: str, new: str, what: str) -> str:
@@ -62,7 +64,7 @@ LOCAL_PARAMS = {
     "prod-gateway-url": GATEWAY,
     "upstream-window-days": "365",
     # not a production SLO: tuning and bench-perf only need a config that runs
-    "tune-max-concurrency": "8",
+    "tune-max-concurrency": str(LOCAL_CONCURRENCY),
     "slo-ttft-p99-ms": "60000",
     "slo-itl-p99-ms": "1000",
 }
@@ -150,6 +152,12 @@ def patch_workflow(wf: dict, images=None) -> dict:
 
     c = t["bench-perf"]["container"]
     c["args"][0] = sub(c["args"][0], "kind=max_duration,seconds=120", "kind=max_duration,seconds=30", "guidellm budget")
+    # The sweep's throughput phase runs at up to 512 concurrent by default. One GPU
+    # serves about 2 req/s, so that backlog outlives every 30 s constant-rate phase
+    # after it and they complete nothing. Capped at the local tuning concurrency.
+    c["args"][0] = sub(c["args"][0], "--profile kind=sweep \\\n",
+                       f"--profile kind=sweep,max_concurrency={LOCAL_CONCURRENCY},sweep_size=6 \\\n",
+                       "guidellm sweep")
     return pin_workflow_images(wf, images or {})
 
 
