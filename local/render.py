@@ -13,7 +13,7 @@ Local deviations (and why):
   5. eval-security max-asr-absolute 0.30 -> 0.45            (user decision: measured PI ASR 31-40%)
   6. smaller budgets: tune --n-trials 2 --num-prompts 100,
      garak: one probe per family, 1 generation, <= 40 prompts per probe, 256 tokens,
-     lm-eval --limit 40, GuideLLM 30 s per phase, 6-point sweep at <= 8 concurrent
+     lm-eval --limit 40 (served and reference pass alike), GuideLLM 30 s per phase, 6-point sweep at <= 8 concurrent
                                                               (the local run proves the flow:
      under an hour for a 27B instead of 4+ hours; scores are noisier than production's)
   7. upstream-window-days 60 -> 365                          (vLLM CI has one 0.5B run, 2026-08)
@@ -146,9 +146,11 @@ def patch_workflow(wf: dict, images=None) -> dict:
                        "--parallel_attempts 32 --generations 1 --config /tmp/local-run.json \\\n",
                        "garak budget")
 
-    c = t["eval-intelligence"]["container"]
-    c["args"][0] = sub(c["args"][0], "--gen_kwargs temperature=0 \\\n",
-                       f"--gen_kwargs temperature=0 --limit {LM_EVAL_LIMIT} \\\n", "lm-eval budget")
+    # The same samples on both sides of served-vs-reference: the reference pass in the
+    # tuning pod gets the limit too (it ran the full sets, served only the first 40).
+    for c in (t["eval-intelligence"]["container"], t["tune-vllm"]["sidecars"][0]):
+        c["args"][0] = sub(c["args"][0], '--gen_kwargs "${OUT_EVAL_GEN_KWARGS}" \\\n',
+                           f'--gen_kwargs "${{OUT_EVAL_GEN_KWARGS}}" --limit {LM_EVAL_LIMIT} \\\n', "lm-eval budget")
 
     c = t["bench-perf"]["container"]
     c["args"][0] = sub(c["args"][0], "kind=max_duration,seconds=120", "kind=max_duration,seconds=30", "guidellm budget")

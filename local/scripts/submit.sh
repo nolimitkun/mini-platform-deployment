@@ -10,6 +10,9 @@ VLLM_IMAGE="${VLLM_IMAGE:-registry.internal/runtimes-patched/vllm-openai}"
 # Size class for the evaluation baselines (xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B,
 # total parameters before quantization); the 0.5B default is xs.
 BASELINE_CLASS="${BASELINE_CLASS:-xs}"
+# Evaluation generation budget: minerva_math500's CoT does not fit lm-eval's default 256
+# tokens (a 27B scored 0/8 at 256, 7/8 at 4096). EVAL_THINKING=on needs a larger budget
+# than the 27B's local max-model-len 8192 allows for math (6/8 answers empty at 6144).
 # One GPU: tuning trials and the HPRD candidate need the GPU the prod release holds.
 # deploy-prod brings prod back (the rendered manifest has replicas: 1); a run that stops
 # earlier leaves prod at 0 until the next successful run or a manual scale.
@@ -28,4 +31,5 @@ argo submit -n model-onboarding --from workflowtemplate/model-onboarding \
   -p gpu-profile=rtx5090x1 -p traffic-profile=rag \
   -p license-allowlist="apache-2.0,mit" \
   -p lm-eval-tasks="ifeval,minerva_math500" \
+  -p eval-max-tokens="${EVAL_MAX_TOKENS:-4096}" -p eval-thinking="${EVAL_THINKING:-}" \
   "$@"

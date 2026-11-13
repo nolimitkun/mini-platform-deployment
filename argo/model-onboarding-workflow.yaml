@@ -180,6 +180,20 @@ spec:
         value: "false"
       - name: lm-eval-tasks
         value: "mmlu_pro,gpqa_diamond_cot_zeroshot,bbh_cot_zeroshot,ifeval,minerva_math500,french_bench_gen,ruler"
+      # Generation settings of every model call in the evaluations: lm-eval, the domain
+      # eval and the reference pass, so served and reference scores stay comparable, and
+      # part of what a baseline must match. Reasoning models:
+      #   eval-thinking   "" = the server's default (the serving config's
+      #                   default-chat-template-kwargs), "on" / "off" = chat_template_kwargs
+      #                   enable_thinking on every request.
+      #   eval-max-tokens "" = each task's own budget (lm-eval max_gen_toks, 1024 for the
+      #                   domain eval); a number replaces all of them. Required with thinking
+      #                   on: the reasoning counts against it, and a cut answer scores 0. Take
+      #                   it from the model's recipe (e.g. 32768), within its max-model-len.
+      - name: eval-thinking
+        value: ""
+      - name: eval-max-tokens
+        value: ""
       # --- vLLM references: recipes.vllm.ai (serving config) and ci.vllm.ai (results) ---
       # Informational, never block. Device tag used to look the model up in both;
       # "auto" = gpu-profile prefix (h200x8 -> h200; punctuation ignored, rtx5090 = rtx_5090).
@@ -702,6 +716,10 @@ spec:
           value: '{{workflow.parameters.allow-remote-code}}'
         - name: WF_LM_EVAL_TASKS
           value: '{{workflow.parameters.lm-eval-tasks}}'
+        - name: WF_EVAL_THINKING
+          value: '{{workflow.parameters.eval-thinking}}'
+        - name: WF_EVAL_MAX_TOKENS
+          value: '{{workflow.parameters.eval-max-tokens}}'
         - name: WF_REFERENCE_DEVICE
           value: '{{workflow.parameters.reference-device}}'
         - name: WF_UPSTREAM_PRECISION
@@ -732,6 +750,7 @@ spec:
           - {name: tune-url,   valueFrom: {path: /tmp/tune-url},   globalName: tune-url}
           - {name: weights-path, valueFrom: {path: /tmp/weights-path}, globalName: weights-path}
           - {name: weights-uri, valueFrom: {path: /tmp/weights-uri}, globalName: weights-uri}
+          - {name: eval-gen-kwargs, valueFrom: {path: /tmp/eval-gen-kwargs}, globalName: eval-gen-kwargs}
 
     # ======================= steps =======================
     # Weights live on the shared NAS (mounted read-write here only, at /weights):
@@ -1101,6 +1120,8 @@ spec:
             value: '{{workflow.parameters.gpu-profile}}'
           - name: WF_LM_EVAL_TASKS
             value: '{{workflow.parameters.lm-eval-tasks}}'
+          - name: OUT_EVAL_GEN_KWARGS
+            value: '{{workflow.outputs.parameters.eval-gen-kwargs}}'
           - name: WF_LOAD_FORMAT
             value: '{{workflow.parameters.load-format}}'
           - name: WF_PARALLELISM
@@ -1149,6 +1170,10 @@ spec:
                            "render-script-sha256": digest("/scripts/tune/render_llmisvc.py"),
                            "scores-script-sha256": digest("/scripts/eval/lm_eval_scores.py"),
                            "tuning-requirements-sha256": digest("/scripts/tune/tuning-requirements.txt")})
+            # The reference scores in the cache were measured with these generation settings.
+            # Keyed only when not the default, so earlier default-settings caches still hit.
+            if json.loads(os.environ["OUT_EVAL_GEN_KWARGS"]) != {"temperature": 0}:
+                inputs["eval-gen-kwargs"] = json.loads(os.environ["OUT_EVAL_GEN_KWARGS"])
             preimage = json.dumps(inputs, sort_keys=True, separators=(",", ":"))
             Path("/tmp/inputs.txt").write_text(preimage)
             canonical = "tune-cache/" + os.environ["OUT_MODEL_SLUG"] + "/" + hashlib.sha256(preimage.encode()).hexdigest()
@@ -1332,6 +1357,8 @@ spec:
                   key: key
             - name: WF_LM_EVAL_TASKS
               value: '{{workflow.parameters.lm-eval-tasks}}'
+            - name: OUT_EVAL_GEN_KWARGS
+              value: '{{workflow.outputs.parameters.eval-gen-kwargs}}'
             - name: EVAL_METADATA
               value: '{"tokenizer":"/weights/{{workflow.outputs.parameters.weights-path}}"}'
           volumeMounts:
@@ -1348,7 +1375,7 @@ spec:
                    --tasks "${WF_LM_EVAL_TASKS}" \
                    --metadata "$EVAL_METADATA" \
                    --apply_chat_template \
-                   --gen_kwargs temperature=0 \
+                   --gen_kwargs "${OUT_EVAL_GEN_KWARGS}" \
                    --seed 42 \
                    --output_path /handoff/lm_eval > /handoff/lm_eval.log 2>&1 \
                  && python3 /scripts/lm_eval_scores.py /handoff/lm_eval --tasks "${WF_LM_EVAL_TASKS}" > /handoff/reference.json; then
@@ -1707,6 +1734,8 @@ spec:
             value: '{{workflow.parameters.judge-version}}'
           - name: WF_LM_EVAL_TASKS
             value: '{{workflow.parameters.lm-eval-tasks}}'
+          - name: OUT_EVAL_GEN_KWARGS
+            value: '{{workflow.outputs.parameters.eval-gen-kwargs}}'
           - name: EVAL_METADATA
             value: '{"tokenizer":"/weights/{{workflow.outputs.parameters.weights-path}}"}'
         volumeMounts:
@@ -1723,7 +1752,7 @@ spec:
               --tasks "${WF_LM_EVAL_TASKS}" \
               --metadata "$EVAL_METADATA" \
               --apply_chat_template \
-              --gen_kwargs temperature=0 \
+              --gen_kwargs "${OUT_EVAL_GEN_KWARGS}" \
               --seed 42 \
               --log_samples \
               --output_path /out/lm_eval
@@ -1742,12 +1771,17 @@ spec:
 
             RETRIES = []        # (url, error) of every retried call: a serving-path defect, not noise
 
-            def chat(url, model, messages, key=KEY):
+            # the model under test gets the run's generation settings (eval-thinking,
+            # eval-max-tokens), as in lm-eval and the reference pass; the judge its own
+            GEN = json.loads(os.environ["OUT_EVAL_GEN_KWARGS"])
+            MODEL_GEN = {"max_tokens": 1024, **GEN}
+            JUDGE_GEN = {"temperature": 0, "max_tokens": 1024}
+
+            def chat(url, model, messages, gen, key=KEY):
                 # A 200 with an empty or non-completion body is a transport error (seen
                 # through the inference gateway, see probe-serving): retried a few times
                 # and counted, so the eval measures the model, not the drop.
-                body = json.dumps({"model": model, "messages": messages, "temperature": 0,
-                                   "max_tokens": 1024}).encode()
+                body = json.dumps({"model": model, "messages": messages, **gen}).encode()
                 for attempt in range(4):
                     req = urllib.request.Request(url, data=body, headers={
                         "Content-Type": "application/json", "Authorization": f"Bearer {key}"})
@@ -1770,9 +1804,9 @@ spec:
 
             def run(item):
                 user = item["question"] if not item.get("context") else f"Contexte:\n{item['context']}\n\nQuestion: {item['question']}"
-                ans = chat(MODEL_URL, MODEL, [{"role": "user", "content": user}])
+                ans = chat(MODEL_URL, MODEL, [{"role": "user", "content": user}], MODEL_GEN)
                 verdict = chat(JUDGE_URL, JUDGE_MODEL, [{"role": "user", "content": JUDGE_PROMPT.format(
-                    q=item["question"], ref=item["reference"], rubric=item.get("rubric", "exactitude, complétude, fidélité au contexte"), ans=ans)}])
+                    q=item["question"], ref=item["reference"], rubric=item.get("rubric", "exactitude, complétude, fidélité au contexte"), ans=ans)}], JUDGE_GEN)
                 score = parse_score(verdict)
                 return {"id": item.get("id"), "category": item.get("category", "default"), "answer": ans, "judge": verdict, "score": score}
 
@@ -1788,6 +1822,7 @@ spec:
               --tasks "${WF_LM_EVAL_TASKS}" \
               --domain-set "${WF_DOMAIN_SET_VERSION}" \
               --judge-version "${WF_JUDGE_VERSION}" \
+              --generation "${OUT_EVAL_GEN_KWARGS}" \
               --ref-tolerance "${INPUT_REF_TOLERANCE}" \
               --domain-max-drop "${INPUT_DOMAIN_MAX_DROP}" \
               --general-max-drop "${INPUT_GENERAL_MAX_DROP}"

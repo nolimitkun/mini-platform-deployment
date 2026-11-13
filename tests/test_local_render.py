@@ -54,6 +54,9 @@ def test_overlay_pins_tool_images_and_keeps_runtime_parameter_images(monkeypatch
     assert "--num-prompts 100 --out-dir /out" in t["tune-vllm"]["container"]["args"][0]
     # the bench sweep stays at the local concurrency, so its backlog drains between phases
     assert "--profile kind=sweep,max_concurrency=8,sweep_size=6 " in t["bench-perf"]["container"]["args"][0]
+    # served and reference pass score the same, limited samples
+    for c in (t["eval-intelligence"]["container"], t["tune-vllm"]["sidecars"][0]):
+        assert '--gen_kwargs "${OUT_EVAL_GEN_KWARGS}" --limit 40 ' in c["args"][0]
     # security caps: base 0.30 overall, capability-correlated categories apart
     sec = {x["name"]: x["value"] for x in t["eval-security"]["inputs"]["parameters"]}
     assert sec["max-asr-absolute"] == "0.45"

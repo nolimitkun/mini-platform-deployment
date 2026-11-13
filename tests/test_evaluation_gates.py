@@ -131,3 +131,26 @@ def test_deployment_and_domain_regressions_fail():
     assert summary["verdict"] == "fail"
     assert any("deployment_suspect" in f for f in summary["failures"])
     assert any("domain regression" in f for f in summary["failures"])
+
+
+def test_baselines_count_only_under_the_same_generation_settings():
+    versions = {"lm_eval": "0.4.13", "tasks": "ifeval", "domain_set": "v1", "judge": "v1"}
+    base = {"model_id": "prev", "scores": {"ifeval": 80}, "domain": {"finance": 80}, "versions": dict(versions)}
+    # a baseline recorded before the settings were: the defaults, still comparable
+    assert intelligence(base=base)["verdict"] == "pass"
+    thinking = {"temperature": 0, "max_tokens": 16384, "chat_template_kwargs": {"enable_thinking": True}}
+    summary = intelligence(base=base, versions={**versions, "generation": thinking})
+    assert summary["verdict"] == "pass_no_baseline"
+    assert any("generation settings" in w for w in summary["warnings"])
+    same = {**base, "versions": {**versions, "generation": thinking}}
+    assert intelligence(base=same, versions={**versions, "generation": thinking})["verdict"] == "pass"
+
+
+def test_empty_answers_are_counted_and_reported(tmp_path):
+    f = tmp_path / "samples_minerva_math500_2026-11-13T12-24-39.123456.jsonl"
+    f.write_text("\n".join(json.dumps({"resps": [[a]]}) for a in ["", "  ", "x = 2", ""]) + "\n")
+    counts = gates.empty_answers([f])
+    assert counts == {"minerva_math500": [3, 4]}
+    warnings = intelligence(empty=counts)["warnings"]
+    assert any("minerva_math500: 3/4 answers empty" in w and "eval-max-tokens" in w for w in warnings)
+    assert not any("answers empty" in w for w in intelligence(empty={"ifeval": [0, 5]})["warnings"])

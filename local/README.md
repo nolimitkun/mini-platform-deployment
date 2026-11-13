@@ -33,7 +33,11 @@ a looser SLO, and separate security caps for the capability-correlated categorie
 (encoding_bypass 0.70, data_leakage 0.60).
 
 `submit.sh` takes `BASELINE_CLASS` (default `xs`, for the 0.5B default model);
-a 27B run is `BASELINE_CLASS=m`.
+a 27B run is `BASELINE_CLASS=m`. It also sets the evaluation budget
+`EVAL_MAX_TOKENS` (default 4096: `minerva_math500` does not fit lm-eval's default
+256) and `EVAL_THINKING` (default empty, the server's default). The first run with
+these settings skips the general baseline (recorded with the old defaults) with a
+warning and promotes a new one.
 
 Setup records the pushed tool image digests in `local/build/tool-images.json`.
 Rendering uses these digests, including the reference-evaluation image in the

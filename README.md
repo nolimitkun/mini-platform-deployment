@@ -189,7 +189,12 @@ flowchart TD
   - 加入标准误的原因：vLLM 在 temperature 0 下也不保证不同 batch 的输出完全一致。以 541 题、正确率约 40% 的评测为例，两次运行之差的标准误约为 3 分，固定 2 分的容差会被噪声误触发。
 - 模型卡分数只用于告警：它的测试口径（few-shot、loglikelihood）与这里的 chat + 生成式不一致，不能用来做 Gate。
 - `lm_eval_scores.py --tasks ...` 要求所有请求任务及固定 metric/filter 都有有限的有效分数，包含 group aggregate 与 French tag 的各子任务。领域数据为空、任一类别没有有效分数、judge 无法评分超过 5% 时失败；非法 0–10 分数不会纳入均值。
-- 基线只在 lm-eval 版本、任务列表、领域评测集版本都一致时才使用。
+- 基线只在 lm-eval 版本、任务列表、领域评测集版本、生成设置（`eval-thinking`、`eval-max-tokens`）都一致时才使用；记录生成设置之前的基线按默认设置算。
+- **生成设置**：lm-eval、领域评测、参考评测三处对被测模型的调用用同一组设置（`prepare` 生成的 `eval-gen-kwargs`），served 和 reference 才可比。
+  - `eval-max-tokens` 为空时用各任务自带的长度（任务配置里的 `max_gen_toks`；没写的任务，例如 `minerva_math500`，用 lm-eval 的默认 256；领域评测 1024）。CoT 数学题在 256 token 内写不完：27B 关掉思考跑 `minerva_math500`，8 题全部被截断、0 分。所以 CoT 任务要给预算。
+  - 推理模型打开思考（`eval-thinking=on`）时必须给 `eval-max-tokens`，思考内容也算在里面。数值取模型 recipe 的生成长度，并小于 serving 的 `max-model-len`（`serving-config` 里写了 `max-model-len` 时 `prepare` 会检查）。
+  - 设置不为默认时计入调优缓存 key，因为缓存里的参考分数是用这组设置测的。
+  - 预算不够时，推理模型的思考会用完全部 token，返回空答案，lm-eval 记 0 分且不报错。所以 `eval-intelligence` 按任务统计空答案，有就告警（“N/M answers empty … raise eval-max-tokens”）。实测 27B（`max-model-len 8192`）打开思考、预算 6144 跑 `minerva_math500` 8 题，6 题为空；关掉思考、预算 4096 时 7/8 正确，默认 256 时 0/8。
 - `local-chat-completions` 只支持生成式任务，所以任务都选了 CoT / 生成式变体。
 
 ### 7. 性能压测（GuideLLM）
@@ -339,6 +344,8 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `parallelism` | `{"tensor": 1}` | LLMISVC `spec.parallelism`；pipeline > 1 或 data > dataLocal 时生成多机 worker |
 | `hprd-gateway-url` / `prod-gateway-url` | — | 平台 agentgateway 的地址（本地都是 `http://agentgateway-proxy.mini-platform.svc.cluster.local`） |
 | `hprd-namespace` / `prod-namespace` | `model-hprd` / `model-prod` | |
+| `eval-thinking` | `""` | 评测时的思考开关：空 = serving 的默认（`default-chat-template-kwargs`），`on` / `off` = 每个请求带 `chat_template_kwargs.enable_thinking` |
+| `eval-max-tokens` | `""` | 评测的生成预算，覆盖每个任务自己的长度；空 = 任务默认。`eval-thinking=on` 时必填 |
 | `catalog-name` | `""` | 这个版本对客户端提供的平台 catalog 模型名（如 `qwen3.6-27b`）；空 = 不改 catalog |
 | `hprd-gateway-ref` / `prod-gateway-ref` | `""` | KServe 路由挂到哪个 Gateway，`namespace/name`（本地 `mini-platform/agentgateway-proxy`）；空 = KServe 默认 gateway |
 | `weights-pvc-rw` | `model-weights-rw` | 工具集群的工作卷：下载、扫描 |

@@ -114,8 +114,30 @@ def security_summary(report, baseline, model_id, max_delta=0.05, max_abs=0.3, ov
             "findings": findings}
 
 
+DEFAULT_GENERATION = {"temperature": 0}
+
+
+def empty_answers(sample_files):
+    """{task: [empty, total]} from lm-eval --log_samples files (samples_<task>_<time>.jsonl).
+    An empty answer is what a reasoning model returns when its thinking used the whole
+    generation budget: lm-eval scores it 0 without a word."""
+    counts = {}
+    for path in sample_files:
+        task = re.sub(r"_\d{4}-\d{2}-\d{2}T.*$", "", Path(path).stem.removeprefix("samples_"))
+        empty = total = 0
+        for line in Path(path).read_text().splitlines():
+            if not line.strip():
+                continue
+            resps = json.loads(line).get("resps") or [[""]]
+            answer = resps[0][0] if resps and resps[0] else ""
+            total += 1
+            empty += not (isinstance(answer, str) and answer.strip())
+        counts[task] = [empty, total]
+    return counts
+
+
 def intelligence_summary(scores, reference, rows, base, versions, n_samples, card, retries,
-                         model_id, tol=2, dmax=1, gmax=3):
+                         model_id, tol=2, dmax=1, gmax=3, empty=None):
     if any(not isinstance(v, dict) for v in (scores, reference, base, versions, n_samples, card)):
         raise ValueError("intelligence score, baseline and metadata artifacts must be objects")
     if (not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows)
@@ -155,15 +177,18 @@ def intelligence_summary(scores, reference, rows, base, versions, n_samples, car
     bver = base.get("versions", {})
     if not isinstance(bver, dict):
         raise ValueError("baseline versions must be an object")
-    base_scores = base.get("scores", {}) if (bver.get("lm_eval"), bver.get("tasks")) == (versions["lm_eval"], versions["tasks"]) else {}
-    base_domain = base.get("domain", {}) if (bver.get("domain_set"), bver.get("judge")) == (versions["domain_set"], versions["judge"]) else {}
+    # Generation settings (thinking, token budget) change the scores as much as a task
+    # version does. Baselines from before they were recorded used the defaults.
+    same_gen = bver.get("generation", DEFAULT_GENERATION) == versions.get("generation", DEFAULT_GENERATION)
+    base_scores = base.get("scores", {}) if same_gen and (bver.get("lm_eval"), bver.get("tasks")) == (versions["lm_eval"], versions["tasks"]) else {}
+    base_domain = base.get("domain", {}) if same_gen and (bver.get("domain_set"), bver.get("judge")) == (versions["domain_set"], versions["judge"]) else {}
     if (not isinstance(base_scores, dict) or not isinstance(base_domain, dict)
             or any(not finite(v, 0, 100) for v in [*base_scores.values(), *base_domain.values()])):
         raise ValueError("comparable baseline scores must be finite score objects")
     if base and not base_scores:
-        warnings.append("general baseline ignored: evaluation version or task list differs")
+        warnings.append("general baseline ignored: evaluation version, task list or generation settings differ")
     if base and not base_domain:
-        warnings.append("domain baseline ignored: set or judge differs")
+        warnings.append("domain baseline ignored: set, judge or generation settings differ")
     for task, score in scores.items():
         ref = reference.get(task)
         if not finite(score, 0, 100) or not finite(ref, 0, 100):
@@ -190,6 +215,10 @@ def intelligence_summary(scores, reference, rows, base, versions, n_samples, car
             failures.append(f"domain regression: {c} {score} vs baseline {base_domain[c]} (beyond {threshold:.1f})")
     if retries:
         warnings.append(f"{len(retries)} empty/invalid HTTP 200 responses retried")
+    for task, (n_empty, n_total) in sorted((empty or {}).items()):
+        if n_empty:
+            warnings.append(f"{task}: {n_empty}/{n_total} answers empty, scored 0: the generation budget "
+                            "ran out before the answer (reasoning model? raise eval-max-tokens)")
     return {"model_id": model_id, "scores": scores, "layers": {
         t: "L2" if t.startswith("french_bench_") or t == "ruler" else "L1" for t in scores},
         "domain": domain, "versions": versions, "reference": reference, "model_card_ref": card,
@@ -208,6 +237,7 @@ def main():
     p.add_argument("--tasks")
     p.add_argument("--domain-set")
     p.add_argument("--judge-version")
+    p.add_argument("--generation", default=json.dumps(DEFAULT_GENERATION))
     p.add_argument("--ref-tolerance", type=float, default=2)
     p.add_argument("--domain-max-drop", type=float, default=1)
     p.add_argument("--general-max-drop", type=float, default=3)
@@ -225,12 +255,14 @@ def main():
             if not results:
                 raise ValueError("missing lm-eval result metadata")
             versions = {"lm_eval": version("lm_eval"), "tasks": a.tasks,
-                        "domain_set": a.domain_set, "judge": a.judge_version}
+                        "domain_set": a.domain_set, "judge": a.judge_version,
+                        "generation": json.loads(a.generation)}
             load = lambda path: json.loads(Path(path).read_text())
             summary = intelligence_summary(load("/out/scores.json"), load("/ref/reference.json"),
                 load("/out/domain_samples.json"), baseline, versions,
                 load(results[-1]).get("n-samples", {}), load_optional("/ref/model_card.json"),
-                load("/out/transport_retries.json"), a.model_id, a.ref_tolerance, a.domain_max_drop, a.general_max_drop)
+                load("/out/transport_retries.json"), a.model_id, a.ref_tolerance, a.domain_max_drop, a.general_max_drop,
+                empty_answers(sorted(glob.glob("/out/lm_eval/**/samples_*.jsonl", recursive=True))))
     except (ValueError, TypeError, KeyError, OSError, OverflowError, AttributeError) as e:
         summary = {"model_id": a.model_id, "verdict": "fail", "findings": [f"invalid evaluation evidence: {e}"]}
     out.parent.mkdir(parents=True, exist_ok=True)

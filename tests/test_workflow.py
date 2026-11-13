@@ -261,9 +261,11 @@ def test_reference_eval_matches_eval_intelligence():
     assert sidecar["image"] == intel["image"]
     for container in (sidecar, intel):
         for frag in ("--model local-chat-completions", "--apply_chat_template",
-                     "--gen_kwargs temperature=0", "--seed 42", "lm_eval_scores.py"):
+                     '--gen_kwargs "${OUT_EVAL_GEN_KWARGS}"', "--seed 42", "lm_eval_scores.py"):
             assert frag in container["args"][0], frag
         assert env_values(container)["WF_LM_EVAL_TASKS"] == "{{workflow.parameters.lm-eval-tasks}}"
+        # same generation settings (thinking, token budget) on both sides
+        assert env_values(container)["OUT_EVAL_GEN_KWARGS"] == "{{workflow.outputs.parameters.eval-gen-kwargs}}"
         assert re.search(r'lm_eval_scores\.py[^\n]*--tasks\s+"\$\{WF_LM_EVAL_TASKS\}"',
                          container["args"][0])
     assert "--reference-handoff /handoff" in TEMPLATES["tune-vllm"]["container"]["args"][0]
@@ -475,3 +477,15 @@ def test_catalog_promotion_follows_a_smoke_tested_prod_release_only_when_asked()
     assert "--env prod" in args and '--transaction "${RUN_NAME}"' in args
     out = TEMPLATES["gitops-catalog"]["outputs"]["parameters"][0]
     assert out["globalName"] == "catalog-change"
+
+
+def test_generation_settings_reach_every_model_call_and_the_baseline_key():
+    intel = TEMPLATES["eval-intelligence"]["container"]["args"][0]
+    # the domain eval sends them to the model under test, not to the judge
+    assert 'chat(MODEL_URL, MODEL, [{"role": "user", "content": user}], MODEL_GEN)' in intel
+    assert "JUDGE_GEN)" in intel and 'MODEL_GEN = {"max_tokens": 1024, **GEN}' in intel
+    assert '--generation "${OUT_EVAL_GEN_KWARGS}"' in intel
+    # the cached reference scores were measured with them: keyed, unless default
+    key = TEMPLATES["tune-cache"]["script"]["source"] if "script" in TEMPLATES["tune-cache"] \
+        else TEMPLATES["tune-cache"]["container"]["args"][0]
+    assert 'inputs["eval-gen-kwargs"]' in key and '!= {"temperature": 0}' in key

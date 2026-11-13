@@ -88,7 +88,29 @@ def validate_inputs(params):
         raise ValueError("tune-seed-config must be an object or list of objects")
     if not re.fullmatch(r"[A-Za-z0-9_]+(?:,[A-Za-z0-9_]+)*", params["lm-eval-tasks"]):
         raise ValueError("lm-eval-tasks must be a comma-separated task list")
+    if params["eval-thinking"] not in ("", "on", "off"):
+        raise ValueError('eval-thinking must be "", on or off')
+    budget = params["eval-max-tokens"]
+    if budget and (not budget.isdigit() or not 1 <= int(budget) <= 262144):
+        raise ValueError("eval-max-tokens must be an integer between 1 and 262144")
+    if params["eval-thinking"] == "on" and not budget:
+        raise ValueError("eval-thinking on needs eval-max-tokens: the reasoning is cut short otherwise")
+    context = fixed.get("max-model-len")
+    if budget and isinstance(context, int) and not isinstance(context, bool) and int(budget) >= context:
+        raise ValueError(f"eval-max-tokens {budget} leaves no room for the prompt within max-model-len {context}")
     return params
+
+
+def eval_gen_kwargs(params):
+    """Generation settings of every model call in the evaluations (lm-eval --gen_kwargs,
+    the domain eval, the reference pass), so served and reference scores stay comparable.
+    Empty parameters leave the server's and each task's defaults alone."""
+    gen = {"temperature": 0}
+    if params["eval-max-tokens"]:
+        gen["max_tokens"] = int(params["eval-max-tokens"])   # overrides each task's max_gen_toks
+    if params["eval-thinking"]:
+        gen["chat_template_kwargs"] = {"enable_thinking": params["eval-thinking"] == "on"}
+    return gen
 
 
 def identifiers(params):
@@ -107,6 +129,7 @@ def identifiers(params):
     for env in ("hprd", "prod"):
         out[f"{env}-url"] = f"{params[f'{env}-gateway-url'].rstrip('/')}/{params[f'{env}-namespace']}/{slug}"
     out["tune-url"] = out["hprd-url"] + "-tune"
+    out["eval-gen-kwargs"] = json.dumps(eval_gen_kwargs(params), sort_keys=True)
     return out
 
 

@@ -45,6 +45,8 @@ def test_default_inputs_and_long_trial_names(params):
     ("deploy-timeout", "0m"), ("parallelism", '{"tensor":0}'),
     ("tune-seed-config", '"not-an-object"'),
     ("catalog-name", "Qwen 3"), ("catalog-name", "../models"), ("catalog-name", "x; id"),
+    ("eval-thinking", "yes"), ("eval-max-tokens", "0"), ("eval-max-tokens", "1e4"),
+    ("eval-max-tokens", "999999"),
 ])
 def test_invalid_inputs_are_rejected_before_identifiers(params, key, value):
     params[key] = value
@@ -65,3 +67,24 @@ def test_real_prepare_command_does_not_execute_parameter(params, tmp_path):
                             env=env, text=True, capture_output=True)
     assert result.returncode != 0 and "invalid workflow inputs" in result.stderr
     assert not marker.exists()
+
+
+def test_eval_generation_settings(params):
+    assert json.loads(identifiers(params)["eval-gen-kwargs"]) == {"temperature": 0}   # defaults: as before
+    params["eval-thinking"] = "on"
+    with pytest.raises(ValueError, match="needs eval-max-tokens"):
+        identifiers(params)
+    params["eval-max-tokens"] = "16384"
+    assert json.loads(identifiers(params)["eval-gen-kwargs"]) == {
+        "temperature": 0, "max_tokens": 16384, "chat_template_kwargs": {"enable_thinking": True}}
+    params.update({"eval-thinking": "off", "eval-max-tokens": ""})
+    assert json.loads(identifiers(params)["eval-gen-kwargs"]) == {
+        "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}
+
+
+def test_eval_budget_must_fit_the_served_context(params):
+    params.update({"serving-config": json.dumps({"max-model-len": 8192}), "eval-max-tokens": "8192"})
+    with pytest.raises(ValueError, match="max-model-len"):
+        identifiers(params)
+    params["eval-max-tokens"] = "6144"
+    assert json.loads(identifiers(params)["eval-gen-kwargs"])["max_tokens"] == 6144
