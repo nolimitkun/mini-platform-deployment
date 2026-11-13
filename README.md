@@ -63,6 +63,7 @@ flowchart TD
     G2 --> DP[deploy-prod<br/>LLMISVC，GitOps]
     DP --> ST[smoke-test-prod]
     ST -->|通过| MK[mark-prod] --> PB[promote-baselines]
+    MK -->|带 catalog-name 时| PC[promote-catalog<br/>平台 catalog 的 PR]
     ST -->|失败| RB[rollback-prod] --> MR[mark-rolled-back]
     DP -->|失败或部署超时| RB
 ```
@@ -363,6 +364,8 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `vllm-startup-timeout` | `1800` | 单次 vLLM 启动的上限（秒），调优和部署的 startup probe 共用；TB 级模型要按小时设 |
 | `deploy-timeout` | `45m` | 一次 GitOps 部署到 Healthy 的上限（权重复制 + 一次启动） |
 | `domain-set-version` | `v1` | 领域评测集版本，发布后不可修改 |
+| `judge-version` | `v1` | judge 模型或其 serving 变了就加一；领域基线只和同一个 judge 的结果比较 |
+| `artifacts-bucket` | `argo-artifacts` | 调优缓存、基线、评测集所在的 bucket，必须是 Argo 默认 artifact 仓库的 bucket |
 | `lm-eval-tasks` | 见模板 | 改动后旧基线不可比 |
 | `baseline-class` | 无，必填 | 评测基线按规模分档：`xs` < 4B、`s` 4–15B、`m` 15–70B、`l` 70–250B、`xl` > 250B（量化前的总参数量）。基线存放在 `<kind>-baselines/<class>/current/`，晋升时也只替换同档的基线 |
 | `license-allowlist` | `apache-2.0,mit,llama3.x,gemma` | 不在列表中 → 告警 |

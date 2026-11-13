@@ -48,8 +48,9 @@ There is no gateway of the pipeline's own: KServe's routes attach to the
 platform's `mini-platform/agentgateway-proxy`. The namespaces `model-onboarding`,
 `model-hprd` and `model-prod`, the MinIO buckets and accounts, and the Secrets
 `gateway-key`, `s3-creds`, `model-weights-s3` and `model-serving-key` all come from
-the platform's `model-serving` app (mini-platform-deployment); `setup.sh` checks
-for them and stops if they are missing. Weights are published to MinIO bucket
+the platform's `model-serving` app (mini-platform-deployment), and KServe itself
+(with LWS, cert-manager and the Gateway API CRDs) from its `kserve-*` apps;
+`setup.sh` checks for all of them and stops if anything is missing. Weights are published to MinIO bucket
 `models` and streamed from there by vLLM.
 
 A run submitted with `-p catalog-name=<model>` (e.g. `qwen3.6-27b`, a `provider:
