@@ -12,12 +12,12 @@ Contract (from argo/model-onboarding-workflow.yaml):
   rollback  --env E --name SLUG --transaction WORKFLOW --rollback [--wait-healthy --timeout]
   catalog   --env prod --name SLUG --transaction WORKFLOW --catalog MODEL --served-model ID --out FILE
 
-catalog: points the platform's model catalog entry MODEL (catalog/models.yaml in the
-platform deployment repo) at the release: deployment <namespace>/SLUG, servedModel ID.
-The real tool opens that PR on the platform repo, which its owners merge. Locally the
-pipeline holds no GitHub credentials: this only checks the release exists and writes the
-change record to FILE (the workflow's catalog-change output), and
-local/scripts/promote-catalog.sh opens the PR from the host.
+catalog: points the platform's catalog model MODEL (a record in the project registry,
+its /models) at the release: deployment <namespace>/SLUG, servedModel ID. The real tool
+files that change request in the registry, whose approvers decide it. Locally the
+pipeline holds no registry credentials: this only checks the release exists and writes
+the change record to FILE (the workflow's catalog-change output), and
+local/scripts/promote-catalog.sh files it from the host, as the person running it.
 
 "Rolled out" never means the LLMInferenceService Ready condition (with maxUnavailable 1
 it is True while 0 pods are ready, see render_llmisvc.py): every workload pod must run

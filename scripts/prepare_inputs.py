@@ -41,7 +41,7 @@ def validate_inputs(params):
     for name in ("hprd-gateway-ref", "prod-gateway-ref"):
         if params[name] and not re.fullmatch(r"[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*", params[name]):
             raise ValueError(f"{name} must be namespace/name")
-    # a model name of the platform catalog (catalog/models.yaml), or "" for none
+    # a model name of the platform catalog (a project registry record), or "" for none
     if params["catalog-name"] and not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,62}", params["catalog-name"]):
         raise ValueError("catalog-name must be a catalog model name")
     for name in ("traffic-profile", "domain-set-version", "judge-version", "serving-stack",
