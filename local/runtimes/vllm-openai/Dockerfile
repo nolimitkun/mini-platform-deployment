@@ -3,7 +3,11 @@
 # The pipeline mirrors and scans it like any runtime (-p vllm-image=...).
 ARG VLLM_VERSION
 FROM docker.io/vllm/vllm-openai:${VLLM_VERSION}
-RUN apt-get update \
+# The day of the build (build-runtime.sh): a new day runs the upgrades below again
+# instead of reusing a cached layer with the packages of an older day.
+ARG PATCHED_ON
+RUN echo "patched on ${PATCHED_ON}" \
+ && apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 # Every installed copy, wherever pip finds it (system and the image's own uv).

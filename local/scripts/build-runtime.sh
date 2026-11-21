@@ -9,7 +9,10 @@ VERSION=${1:?usage: build-runtime.sh <vllm version>}
 HERE="$(cd "$(dirname "$0")" && pwd)"
 IMG=registry.internal/runtimes-patched/vllm-openai:$VERSION
 eval "$(minikube -p mini-platform docker-env)"
-docker build --network host --build-arg VLLM_VERSION="$VERSION" -t "$IMG" "$HERE/../runtimes/vllm-openai"
+# PATCHED_ON changes daily, so the upgrade layers run again: a cached layer keeps the
+# packages of the day it was built, and fixes released since would never get in.
+docker build --network host --build-arg VLLM_VERSION="$VERSION" --build-arg PATCHED_ON="$(date -u +%F)" \
+  -t "$IMG" "$HERE/../runtimes/vllm-openai"
 docker run --rm --network host -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest \
   image --quiet --scanners vuln --severity CRITICAL --ignore-unfixed --exit-code 1 "$IMG"
 docker push "$IMG"
