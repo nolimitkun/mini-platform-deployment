@@ -145,8 +145,8 @@ over the registry's `key_spend_30d_usd` and `key_budget_usd`. Its hourly CronJob
 `project-registry-usage` turns the gateway's access log (Loki; every line has the
 project and key) into a spend and usage ledger, Parquet in the MinIO bucket
 `registry-usage`, for the portal's Usage page. OPA Control Plane was
-removed. **agentregistry** is the catalog of MCP servers and agents; its static entries
-live in `minikube/gitops/agentregistry-catalog`.
+removed. **agentregistry** is the catalog of MCP servers and agents; the project registry
+applies both from its records (the catalog settings' `mcpServers`, and the agents).
 
 Self-hosted models are KServe `LLMInferenceService`s in `model-hprd` /
 `model-prod`, created by the model onboarding pipeline (separate repo,

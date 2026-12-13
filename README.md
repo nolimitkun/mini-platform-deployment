@@ -551,7 +551,6 @@ shared `minikube/gitops/app-resources` chart rendered against a sibling
 | `mini-platform-model-serving` | `minikube/gitops/model-serving` | `minikube/gitops/model-serving/values.yaml` |
 | `mini-platform-agentregistry-postgresql` | `charts/postgresql` | `minikube/values/agentregistry-postgresql-values.yaml` |
 | `mini-platform-agentregistry` | `charts/agentregistry` | `minikube/values/agentregistry-values.yaml` |
-| `mini-platform-agentregistry-catalog` | `minikube/gitops/agentregistry-catalog` | `minikube/gitops/agentregistry-catalog/values.yaml` |
 | `mini-platform-open-webui` | `charts/open-webui` | `minikube/values/open-webui-values.yaml` |
 | `mini-platform-kagent-crds` | `charts/kagent-crds` | `minikube/values/kagent-crds-values.yaml` |
 | `mini-platform-kagent` | `charts/kagent` | `minikube/values/kagent-values.yaml` |
