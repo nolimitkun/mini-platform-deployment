@@ -910,8 +910,7 @@ curl -s http://agentgateway.test/v1/chat/completions -H "Authorization: Bearer $
   them.
 - **Gemini Live websocket.** Plain passthrough, tested end to end through the
   gateway: `gemini-3.8-live` (spoken reply) and `gemini-3.5-transcribe-live`
-  (transcript) on `/google/vertex-eu/`. The older Live 2.5 model and its
-  `europe-west1` route are retired.
+  (transcript) on `/google/vertex-eu/`.
 
 ## Scaling to many projects
 

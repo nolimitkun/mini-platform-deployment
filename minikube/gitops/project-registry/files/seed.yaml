@@ -157,6 +157,15 @@ model:
       output: 15
     provider: VertexAI
     region: eu
+  qwen2.5-1.5b:
+    auto: false
+    deployment: model-prod/qwen-qwen2-5-1-5b-instruct-989aa798-b710b1
+    placement: onprem
+    price:
+      input: 0
+      output: 0
+    provider: KServe
+    servedModel: Qwen/Qwen2.5-1.5B-Instruct@989aa7980e4cf806f80c7fef2b1adb7bc71aa306
   qwen4-35b-a3b:
     deployment: model-prod/radixark-qwen4-35b-a3b-nvfp4-b5e5f103-21896b
     placement: onprem
