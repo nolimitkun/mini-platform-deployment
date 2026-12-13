@@ -25,6 +25,10 @@ team (platform-admins).
     KEYCLOAK_URL   reach Keycloak here instead of at the issuer's host (a port-forward),
                    still as that host
 
+A run the project registry submitted (an onboarding request) needs none of this: the
+registry files its release itself once the run succeeds, a new name included (as a
+KServe model with auto: false). This script is for a run submitted outside the registry.
+
 Exit status: 0 change filed, 3 the record already points at the release, 1 refused.
 """
 from __future__ import annotations

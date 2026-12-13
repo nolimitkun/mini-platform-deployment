@@ -138,6 +138,7 @@ flowchart TD
 - **谁能审批**（本地已实现，见 `local/infra/approval-rbac.yaml`、`argo-server-readonly.yaml`）：
   - 只有 sensor 的 SA 有 workflow 的 update 权限（resume）；Argo Server 的角色只读，UI 上无法 resume。
   - `approval-*` ConfigMap 由 ValidatingAdmissionPolicy 保护，只有 sensor 的 SA 能创建、修改，集群管理员直接 `kubectl create` 也会被拒，伪造的审批记录过不了 gate-check。
+- **在 project registry 里审批**（平台上已实现）：通过 registry 提交的运行，gate 在 registry 里决定（门户 Onboarding 页，或 `POST /onboarding/<id>/gates/<gate>`）：安全 gate 由安全团队、上线 gate 由平台团队审批，提交人不能审批自己的运行。registry 以 sensor 的 SA（`onboarding-approver`，模拟身份）写入同一个 `approval-*` ConfigMap 并 resume，gate-check 和准入策略都不变。`local/scripts/approve.sh` 只作为不经过 registry 时的备用办法。
 - **Gate 1（安全）**：看静态扫描、镜像扫描、兼容性检查的结果。
 - **Gate 2（上线）**：看模型页上的完整评测结果。
 
@@ -327,7 +328,11 @@ pytest -q
 # 部署到 workflows 所在的 namespace（脚本会打包成 ConfigMap）
 kubectl apply -k . -n <namespace>
 
-# 启动一次 onboarding
+# 启动一次 onboarding：在平台上，向 project registry 提交申请（门户 Onboarding 页，
+# 或 POST /onboarding/<id>，spec.parameters 就是下面这些 workflow 参数）。平台团队和
+# 安全团队批准后，registry 提交 workflow、跟踪进度、在 registry 里审批 gate；带
+# catalog-name 的运行成功后，registry 把这个版本作为 catalog 变更申请提交（新名字是
+# auto: false 的 KServe 模型）。不经过 registry 时，直接提交：
 argo submit --from workflowtemplate/model-onboarding -n <namespace> \
   -p hf-repo=meta-llama/Llama-3.1-8B-Instruct \
   -p hf-revision=<40 位 commit sha> \
