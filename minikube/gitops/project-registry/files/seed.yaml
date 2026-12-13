@@ -128,10 +128,6 @@ google_api:
     host: aiplatform.eu.rep.googleapis.com
     http1Only: true
     placement: gcp
-  vertex-europe-west1:
-    host: europe-west1-aiplatform.googleapis.com
-    http1Only: true
-    placement: gcp
 model:
   deepseek-v4-pro:
     placement: external

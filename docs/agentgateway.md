@@ -191,9 +191,8 @@ gateway, which adds the Google token:
 | `/google/speech/...` | Speech-to-Text v2, Chirp 3, `eu-speech.googleapis.com` |
 | `/google/tts/...` | Text-to-Speech, Chirp 3 HD voices, `eu-texttospeech.googleapis.com` |
 | `/google/vertex-eu/...` | Vertex AI `eu`: Gemini TTS through `generateContent`, and the Gemini Live websocket (`gemini-3.8-live`, `gemini-3.5-transcribe-live`) |
-| `/google/vertex-europe-west1/...` | Vertex AI `europe-west1`: the older Gemini Live 2.5 Flash native audio websocket |
 
-Both Vertex routes pin HTTP/1.1 to Google (`http1Only` on the registry
+The Vertex route pins HTTP/1.1 to Google (`http1Only` on the registry
 record): a websocket upgrade fails over the gateway's default HTTP/2 upstream
 (Google answers 404). REST calls work the same over HTTP/1.1.
 
@@ -911,8 +910,8 @@ curl -s http://agentgateway.test/v1/chat/completions -H "Authorization: Bearer $
   them.
 - **Gemini Live websocket.** Plain passthrough, tested end to end through the
   gateway: `gemini-3.8-live` (spoken reply) and `gemini-3.5-transcribe-live`
-  (transcript) on `/google/vertex-eu/`, `gemini-live-2.5-flash-native-audio` on
-  `/google/vertex-europe-west1/`.
+  (transcript) on `/google/vertex-eu/`. The older Live 2.5 model and its
+  `europe-west1` route are retired.
 
 ## Scaling to many projects
 

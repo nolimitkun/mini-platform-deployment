@@ -21,7 +21,7 @@
 # Idempotent.
 set -euo pipefail
 
-HOSTS=(eu-speech.googleapis.com eu-texttospeech.googleapis.com europe-west1-aiplatform.googleapis.com
+HOSTS=(eu-speech.googleapis.com eu-texttospeech.googleapis.com
   sts.googleapis.com iamcredentials.googleapis.com)
 REP_HOSTS=(aiplatform.eu.rep.googleapis.com)
 MARKER="# gcp-psc-dns"
