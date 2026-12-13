@@ -39,6 +39,23 @@ gatewayModels:
   # Application), so the routes don't wait for Argo CD's ~3-minute poll.
   argoApp: argocd/mini-platform-gateway-models
 
+# A project's resources (its record's resources; nolimitkun/project-registry
+# docs/design.md "Project resources"): the publisher writes their credentials to
+# <mount>/<path>/<project> (Vault policy project-resources, deploy-minikube.sh),
+# publishes the project-resources chart next to gateway-models (the
+# project-resources application installs it) and keeps the projects' Keycloak groups
+# through its own client (project-registry-groups, keycloak-values.yaml).
+projectResources:
+  mount: mini-platform
+  path: project-resources
+  argoApp: argocd/mini-platform-project-resources
+  keycloak:
+    url: http://keycloak.mini-platform.svc.cluster.local
+    host: keycloak.test
+    realm: mini-platform
+    clientId: project-registry-groups
+    secret: keycloak-registry-groups
+
 # The gateway's API keys: the publisher writes agentgateway-api-keys and
 # agentgateway-client-keys in this KV mount from the records (its registry/keys.py),
 # with the signing role's Vault token (policy gateway-keys, deploy-minikube.sh).

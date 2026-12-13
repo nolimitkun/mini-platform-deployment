@@ -100,6 +100,9 @@ keycloakConfigCli:
       valueFrom: {secretKeyRef: {name: keycloak-registry-users, key: SSO_SECURITY_REVIEWER_PASSWORD}}
     - name: SSO_COST_OWNER_PASSWORD
       valueFrom: {secretKeyRef: {name: keycloak-registry-users, key: SSO_COST_OWNER_PASSWORD}}
+    # The project registry's own client for projects' Keycloak groups (keycloak-registry-groups).
+    - name: REGISTRY_GROUPS_CLIENT_SECRET
+      valueFrom: {secretKeyRef: {name: keycloak-registry-groups, key: REGISTRY_GROUPS_CLIENT_SECRET}}
   # Vault-managed, via VSO. Supplies every *_CLIENT_SECRET and the two seed user
   # passwords interpolated below. Written by scripts/bootstrap-vault-secrets.sh.
   extraEnvVarsSecret: keycloak-sso
@@ -173,6 +176,21 @@ keycloakConfigCli:
                 userinfo.token.claim: "true"
 
       clients:
+        # The project registry's publisher, for the Keycloak groups of projects'
+        # resources (project-<id>-owners, -members; nolimitkun/project-registry
+        # registry/resources.py). Client credentials only; its service account
+        # (below) may manage users and groups. It only touches groups it made
+        # (attribute project-registry-project), never the realm's own.
+        - clientId: project-registry-groups
+          name: Project registry (project groups)
+          enabled: true
+          protocol: openid-connect
+          publicClient: false
+          serviceAccountsEnabled: true
+          standardFlowEnabled: false
+          implicitFlowEnabled: false
+          directAccessGrantsEnabled: false
+          secret: $(env:REGISTRY_GROUPS_CLIENT_SECRET)
         # The project registry's API checks access tokens issued to this client
         # (azp) and reads the groups claim. Public, no secret: its portal page
         # (registry.test/portal/) logs in with the authorization code flow and
@@ -380,6 +398,11 @@ keycloakConfigCli:
       # passwords come from Vault. Add real users in the admin console — the
       # import below does not delete users it did not create.
       users:
+        - username: service-account-project-registry-groups
+          enabled: true
+          serviceAccountClientId: project-registry-groups
+          clientRoles:
+            realm-management: [manage-users, view-users, query-users, query-groups]
         - username: platform-admin
           enabled: true
           emailVerified: true

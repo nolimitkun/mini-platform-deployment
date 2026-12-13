@@ -1071,10 +1071,29 @@ path "mini-platform/data/agentgateway-client-keys" {
   capabilities = ["create", "read", "update"]
 }
 EOF
+# ... and each project's resources' credentials (its registry/resources.py): one entry
+# per project under project-resources/, deleted once the project's grace period is over.
+kubectl -n "$NS" exec -i vault-0 -- env \
+  VAULT_ADDR=http://127.0.0.1:8200 \
+  VAULT_TOKEN="$VAULT_TOKEN" \
+  vault policy write project-resources - >/dev/null <<'EOF'
+path "mini-platform/data/project-resources/*" {
+  capabilities = ["create", "read", "update"]
+}
+path "mini-platform/metadata/project-resources/*" {
+  capabilities = ["delete"]
+}
+EOF
+# The registry's Keycloak client secret, on a cluster from before it existed
+# (bootstrap-vault-secrets.sh writes it on a new one).
+if ! vault_exec kv get mini-platform/keycloak-registry-groups >/dev/null 2>&1; then
+  vault_exec kv put mini-platform/keycloak-registry-groups \
+    REGISTRY_GROUPS_CLIENT_SECRET="$(openssl rand -base64 32 | tr -d '\n')" >/dev/null
+fi
 vault_exec write auth/kubernetes/role/bundle-signer \
   bound_service_account_names=project-registry \
   bound_service_account_namespaces="$NS" \
-  policies=bundle-signer,gateway-keys \
+  policies=bundle-signer,gateway-keys,project-resources \
   ttl=15m >/dev/null
 # Only key version 1 is published: a rotation is a new key id in OPA's config.
 signing_public_key="$(vault_exec read -format=json transit/keys/opa-bundles | jq -r '.data.keys["1"].public_key')"

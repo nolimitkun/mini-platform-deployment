@@ -10,6 +10,9 @@ vaultSecrets:
   - keycloak-sso
   # The project registry's reviewer accounts (security-reviewer, cost-owner).
   - keycloak-registry-users
+  # The project registry's own client secret for projects' Keycloak groups; the
+  # registry's publisher reads the same Secret.
+  - keycloak-registry-groups
 
 # Argo CD is the one consumer outside the mini-platform namespace: it resolves
 # `$argocd-oidc:clientSecret` against a Secret in its own namespace, and only
