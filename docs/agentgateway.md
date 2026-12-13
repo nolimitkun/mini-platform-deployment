@@ -82,7 +82,7 @@ Outside the cluster, the same endpoints are at `http://agentgateway.test`.
 
 | Model | Where | Placement |
 |-------|-------|-----------|
-| `qwen3.6-27b` | vLLM on the local GPU | `onprem` |
+| `qwen4-35b-a3b` | vLLM on the local GPU | `onprem` |
 | `gemini-4-neon`, `gemini-4-argon`, `gemini-4-hydrogen` | Vertex AI `eu`, through `aiplatform.eu.rep.googleapis.com` and the VPN | `gcp` |
 | `deepseek-v4-pro` | `api.deepseek.com` over the internet | `external` |
 
@@ -381,7 +381,7 @@ An agent can only narrow its project. A call with one of its keys gets:
 - the project's rate limit and budget, shared with the project's other keys, and
   the key's own if the project's `key_limits` gives it any.
 
-Denials name the agent, for example `model qwen3.6-27b is not allowed for agent
+Denials name the agent, for example `model qwen4-35b-a3b is not allowed for agent
 kagent-k8s-agent (project kagent)`.
 
 ### Tool risk and autonomy
@@ -617,7 +617,7 @@ everything.
 
 Catalog prices are the rates agentgateway v1.8.1's built-in price table bills
 in USD per million tokens, checked against its cost metrics. On-prem models have
-no per-token charge, so `cheapest` picks `qwen3.6-27b` whenever a project may
+no per-token charge, so `cheapest` picks `qwen4-35b-a3b` whenever a project may
 use it.
 
 A catalog model with `auto: false` is left out of the cheapest and fastest
@@ -882,7 +882,7 @@ curl -s http://agentgateway.test/v1/chat/completions -H "Authorization: Bearer $
 | Open WebUI key, `deepseek-v4-pro` | 403, `not allowed for project open-webui (internal data)` |
 | Open WebUI key, `/v1/models` | No `deepseek-v4-pro`; kagent's key lists it |
 | Holmes key, `tools/call` of `kagent-tools_*` | 403, `tool ... is not allowed for agent holmes (project holmes)` |
-| `kagent-k8s-agent` key, `qwen3.6-27b` | 403, `not allowed for agent kagent-k8s-agent (project kagent)`; the `kagent` key gets 200 |
+| `kagent-k8s-agent` key, `qwen4-35b-a3b` | 403, `not allowed for agent kagent-k8s-agent (project kagent)`; the `kagent` key gets 200 |
 | `kagent-k8s-agent` key, `/v1/models` | `deepseek-v4-pro` and the `auto` models only |
 | 31 quick requests with the Holmes key | the last gets 429 with `retry-after` |
 | `curl opa:8181/v1/data/system/bundles` | `gateway-policy` and `gateway-projects`, with disjoint roots |

@@ -44,8 +44,8 @@ Open WebUI ──▶ agentgateway ──▶ KServe InferencePool (EPP) ──▶
 Open WebUI, kagent and HolmesGPT each call **agentgateway** with an API key of
 their own project or, for a registered agent, of the agent (which narrows its
 project's models and tools). Projects, agents and exceptions live in the
-**project registry**, their only home (a new cluster's registry starts from the seed in `minikube/gitops/project-registry/files/seed.yaml`). It serves every model on one OpenAI-compatible endpoint (`qwen3.6-27b`:
-`unsloth/Qwen3.6-27B-NVFP4` as a KServe release that the model onboarding
+**project registry**, their only home (a new cluster's registry starts from the seed in `minikube/gitops/project-registry/files/seed.yaml`). It serves every model on one OpenAI-compatible endpoint (`qwen4-35b-a3b`:
+`RadixArk/Qwen4-35B-A3B-NVFP4` as a KServe release that the model onboarding
 pipeline tuned, evaluated and deployed, its weights streamed from MinIO; see
 "Self-hosted models" in `docs/agentgateway.md`; the Gemini models
 on Vertex AI, `deepseek-v4-pro`), passes Google's speech APIs through, and merges
@@ -955,7 +955,7 @@ curl http://agentgateway.test/v1/models -H "Authorization: Bearer ${AGW_KEY}"
 curl http://agentgateway.test/v1/chat/completions \
   -H "Authorization: Bearer ${AGW_KEY}" \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen3.6-27b","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
+  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Say hello in one sentence."}]}'
 ```
 
 A request the policy refuses gets a 403 that names the reason, for example an

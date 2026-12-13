@@ -94,14 +94,14 @@ catalog:
       code:
       - deepseek-v4-pro
       - gemini-4-hydrogen
-      - qwen3.6-27b
+      - qwen4-35b-a3b
       general:
       - gemini-4-hydrogen
-      - qwen3.6-27b
+      - qwen4-35b-a3b
       reasoning:
       - gemini-4-neon
       - deepseek-v4-pro
-      - qwen3.6-27b
+      - qwen4-35b-a3b
 exception:
   holmes:
     models:
@@ -160,14 +160,14 @@ model:
       output: 15
     provider: VertexAI
     region: eu
-  qwen3.6-27b:
-    deployment: model-prod/unsloth-qwen3-6-27b-nvfp4-ccdaab7e-e8eb38
+  qwen4-35b-a3b:
+    deployment: model-prod/radixark-qwen4-35b-a3b-nvfp4-b5e5f103-21896b
     placement: onprem
     price:
       input: 0
       output: 0
     provider: KServe
-    servedModel: unsloth/Qwen3.6-27B-NVFP4@ccdaab7e68af2409599b8949a8f2685703c9bae5
+    servedModel: RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103d0413640b83981af5b9cb932fd0e6d53
 project:
   admin:
     budget:
@@ -219,7 +219,7 @@ project:
     - model-onboarding
     models:
       allow:
-      - qwen3.6-27b
+      - qwen4-35b-a3b
     owner: platform team
     placement:
     - onprem
