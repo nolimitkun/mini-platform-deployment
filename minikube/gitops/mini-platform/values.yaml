@@ -353,13 +353,6 @@ applications:
     resourcesFile: minikube/values/agentregistry-resources.yaml
     releaseName: agentregistry
     wave: "1"
-  # The registry's catalog, in Git (agentregistry-catalog/files/catalog.yaml),
-  # applied to its API by a PostSync Job once the registry is up.
-  agentregistry-catalog:
-    chartPath: minikube/gitops/agentregistry-catalog
-    valuesFile: minikube/gitops/agentregistry-catalog/values.yaml
-    releaseName: agentregistry-catalog
-    wave: "2"
   # The namespaces self-hosted models are served from (KServe
   # LLMInferenceServices, deployed by the model onboarding pipeline) and the
   # pipeline's own, with what they need from the platform: weight-store and

@@ -84,6 +84,11 @@ agent:
       name: promql-agent
 catalog:
   settings:
+    mcpServers:
+      platform-tools:
+        description: Grafana MCP (Prometheus, Loki, Tempo, dashboards) and kagent's Kubernetes and Helm tools, merged by agentgateway. Tool names are prefixed grafana_ and kagent-tools_. Needs a gateway API key; OPA limits each client to its allowed tools.
+        title: Platform tools
+        url: http://agentgateway-proxy.mini-platform.svc.cluster.local/mcp
     servingNamespaces:
     - model-hprd
     - model-prod

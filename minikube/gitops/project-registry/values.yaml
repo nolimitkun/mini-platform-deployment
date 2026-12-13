@@ -132,8 +132,8 @@ usage:
   # On-prem tokens priced at this model's catalog price, on the Usage page.
   referenceModel: gemini-4-hydrogen
 
-# The registry applies its registered agents to agentregistry's catalog after
-# each publish and every hour (agentregistry-catalog has the static entries).
+# The registry applies the catalog's listed MCP servers (mcpServers) and its
+# registered agents to agentregistry after each publish and every hour.
 agentregistryUrl: http://agentregistry.mini-platform.svc.cluster.local:12121
 
 # First load of an empty registry (an Argo CD PostSync hook; does nothing once
