@@ -93,15 +93,15 @@ catalog:
     tasks:
       code:
       - deepseek-v4-pro
-      - gemini-3.8-flash
-      - qwen3.6-27b
+      - gemini-4-hydrogen
+      - qwen4-35b-a3b
       general:
-      - gemini-3.5-flash-lite
-      - qwen3.6-27b
+      - gemini-4-hydrogen
+      - qwen4-35b-a3b
       reasoning:
-      - gemini-4-argon
+      - gemini-4-neon
       - deepseek-v4-pro
-      - qwen3.6-27b
+      - qwen4-35b-a3b
 exception:
   holmes:
     models:
@@ -139,27 +139,6 @@ model:
       output: 1.98
     provider: Deepseek
     secretRef: agentgateway-deepseek
-  gemini-3.5-flash:
-    placement: gcp
-    price:
-      input: 1.5
-      output: 9
-    provider: VertexAI
-    region: eu
-  gemini-3.5-flash-lite:
-    placement: gcp
-    price:
-      input: 0.3
-      output: 2.5
-    provider: VertexAI
-    region: eu
-  gemini-3.8-flash:
-    placement: gcp
-    price:
-      input: 0.75
-      output: 3.75
-    provider: VertexAI
-    region: eu
   gemini-4-argon:
     placement: gcp
     price:
@@ -167,14 +146,28 @@ model:
       output: 10
     provider: VertexAI
     region: eu
-  qwen3.6-27b:
-    deployment: model-prod/unsloth-qwen3-6-27b-nvfp4-ccdaab7e-e8eb38
+  gemini-4-hydrogen:
+    placement: gcp
+    price:
+      input: 1.5
+      output: 7.5
+    provider: VertexAI
+    region: eu
+  gemini-4-neon:
+    placement: gcp
+    price:
+      input: 3
+      output: 15
+    provider: VertexAI
+    region: eu
+  qwen4-35b-a3b:
+    deployment: model-prod/radixark-qwen4-35b-a3b-nvfp4-b5e5f103-21896b
     placement: onprem
     price:
       input: 0
       output: 0
     provider: KServe
-    servedModel: unsloth/Qwen3.6-27B-NVFP4@ccdaab7e68af2409599b8949a8f2685703c9bae5
+    servedModel: RadixArk/Qwen4-35B-A3B-NVFP4@b5e5f103d0413640b83981af5b9cb932fd0e6d53
 project:
   admin:
     budget:
@@ -226,7 +219,7 @@ project:
     - model-onboarding
     models:
       allow:
-      - qwen3.6-27b
+      - qwen4-35b-a3b
     owner: platform team
     placement:
     - onprem
