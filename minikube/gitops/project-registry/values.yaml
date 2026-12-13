@@ -136,6 +136,13 @@ usage:
 # registered agents to agentregistry after each publish and every hour.
 agentregistryUrl: http://agentregistry.mini-platform.svc.cluster.local:12121
 
+# Model onboarding requests (onboarding records): the publisher runs the pipeline's
+# WorkflowTemplate in this namespace and decides its gates as onboarding-approver.
+# Unset: requests can be filed and approved, but nothing runs them.
+onboarding:
+  namespace: model-onboarding
+  template: model-onboarding
+
 # First load of an empty registry (an Argo CD PostSync hook; does nothing once
 # it has records): its latest snapshot, or else files/seed.yaml on a new
 # cluster. Every imported project's owner group:
