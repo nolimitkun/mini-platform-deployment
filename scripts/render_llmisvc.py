@@ -38,7 +38,6 @@ import shlex
 import sys
 
 API_VERSION = "serving.kserve.io/v1alpha2"
-MODEL_MOUNT = "/mnt/models"
 # vLLM serves an object-store model only through the Run:ai streamer
 S3_LOAD_FORMATS = {"runai_streamer", "runai_streamer_sharded"}
 # `vllm serve` for s3:// weights, in place of the preset's (which serves /mnt/models).

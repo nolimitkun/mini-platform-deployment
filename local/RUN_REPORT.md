@@ -200,7 +200,7 @@ Run 6 的关键结果：
 
   修复后每个请求正好 1 个 EPP 流，没有溢出。
 
-**当前环境状态**：集群里的 ai-gateway-controller 已换成 `registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595`（`helm upgrade aieg --set controller.image...`），但 `local/infra/kserve/install.sh` 还没改，重装会回到有 bug 的 v1.1.0。prod：`model-prod` 运行着 Run D 部署的 1.5B LLMISVC（占用 GPU）；HPRD 为空。
+**报告时的环境状态**（已过时：KServe 后来改由平台提供，`local/infra/kserve/install.sh` 已删除；网关改为 agentgateway）：集群里的 ai-gateway-controller 已换成 `registry.internal/tools/ai-gateway-controller:v1.1.0-pr2595`（`helm upgrade aieg --set controller.image...`），但 `local/infra/kserve/install.sh` 还没改，重装会回到有 bug 的 v1.1.0。prod：`model-prod` 运行着 Run D 部署的 1.5B LLMISVC（占用 GPU）；HPRD 为空。
 
 **网关修复后的全流程（Run C4 / D，2026-10-10）**
 

@@ -405,7 +405,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 **按环境调整**
 
 - [ ] `hprd-gateway-url` / `prod-gateway-url`，以及 Gateway 的路由格式（KServe 默认 `<gateway>/<namespace>/<name>`）
-- [ ] RWX 存储类（模板中默认为 `ocs-storagecluster-cephfs`）
+- [ ] 工作卷 PVC（参数 `weights-pvc-rw`，默认 `model-weights-rw`）及其 RWX 存储类：模板不指定存储类，由 PVC 决定
 - [ ] `networkpolicy.yaml` 中的网段和 DNS 选择器；如果出网必须走代理，替换 `0.0.0.0/0`
 - [ ] `kustomization.yaml` 中的 `gpu-pool-limits` 和内部 PyPI 地址
 - [ ] Secrets：平台提供 `gateway-key`、`s3-creds`（及 serving 侧的 `model-weights-s3`、`model-serving-key`）；自备 `hf-token`、`model-registry-token`、`docs-repo`、`notify-webhook`

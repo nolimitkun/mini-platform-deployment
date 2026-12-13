@@ -25,7 +25,6 @@ so the Gate 1 notification and the tuning seed always resolve.
 import argparse
 import json
 import re
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
