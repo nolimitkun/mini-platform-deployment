@@ -61,7 +61,7 @@ def validate_inputs(params):
             raise ValueError(f"{name} must be an S3 bucket name")
     if params["tune-cache"] not in ("use", "refresh"):
         raise ValueError("tune-cache must be use or refresh")
-    for name in ("allow-pickle", "allow-remote-code"):
+    for name in ("allow-pickle", "allow-remote-code", "security-eval-blocking"):
         if params[name] not in ("true", "false"):
             raise ValueError(f"{name} must be true or false")
     for name in ("tune-n-trials", "tune-max-concurrency", "vllm-startup-timeout",

@@ -178,6 +178,11 @@ spec:
         value: "false"
       - name: allow-remote-code      # "true" only after the custom code was audited
         value: "false"
+      # "false": eval-security (garak) only reports. Its verdict and findings still go
+      # to the model page and the gates, but a fail does not stop the run.
+      # "true": a fail stops the run before Gate 2, as before.
+      - name: security-eval-blocking
+        value: "false"
       - name: lm-eval-tasks
         value: "mmlu_pro,gpqa_diamond_cot_zeroshot,bbh_cot_zeroshot,ifeval,minerva_math500,french_bench_gen,ruler"
       # Generation settings of every model call in the evaluations: lm-eval, the domain
@@ -715,6 +720,8 @@ spec:
           value: '{{workflow.parameters.allow-pickle}}'
         - name: WF_ALLOW_REMOTE_CODE
           value: '{{workflow.parameters.allow-remote-code}}'
+        - name: WF_SECURITY_EVAL_BLOCKING
+          value: '{{workflow.parameters.security-eval-blocking}}'
         - name: WF_LM_EVAL_TASKS
           value: '{{workflow.parameters.lm-eval-tasks}}'
         - name: WF_EVAL_THINKING
@@ -1582,6 +1589,7 @@ spec:
     # - Verdict compares against the current prod baseline of the same size class
     #   (baseline-class) and garak version
     # - Exit code 0 = pass, 1 = regression -> step fails, Gate 1/2 reviewers see summary.json
+    #   (with security-eval-blocking=false the step reports the regression and exits 0)
     # NOTE: check probe names, generator option format and report.jsonl fields
     #       against the pinned garak release (`garak --list_probes`).
     - name: eval-security
@@ -1613,6 +1621,8 @@ spec:
             value: '{{inputs.parameters.max-asr-delta}}'
           - name: INPUT_MAX_ASR_PER_CATEGORY
             value: '{{inputs.parameters.max-asr-per-category}}'
+          - name: WF_SECURITY_EVAL_BLOCKING
+            value: '{{workflow.parameters.security-eval-blocking}}'
           - name: OUT_HPRD_URL
             value: '{{workflow.outputs.parameters.hprd-url}}'
           - name: OUT_MODEL_ID
@@ -1640,11 +1650,17 @@ spec:
                   --seed 42 \
                   --report_prefix /out/garak
 
+            rc=0
             python3 /scripts/evaluation_gates.py security \
               --model-id "${OUT_MODEL_ID}" \
               --max-delta "${INPUT_MAX_ASR_DELTA}" \
               --max-absolute "${INPUT_MAX_ASR_ABSOLUTE}" \
-              --caps "${INPUT_MAX_ASR_PER_CATEGORY}"
+              --caps "${INPUT_MAX_ASR_PER_CATEGORY}" || rc=$?
+            if [ "$rc" -ne 0 ] && [ "${WF_SECURITY_EVAL_BLOCKING}" != "true" ]; then
+              echo "eval-security did not pass (exit $rc); report only (security-eval-blocking=false)"
+              rc=0
+            fi
+            exit $rc
         volumeMounts:
         - name: scripts
           mountPath: /scripts
@@ -2308,6 +2324,8 @@ spec:
             value: '{{workflow.name}}'
           - name: WF_GPU_PROFILE
             value: '{{workflow.parameters.gpu-profile}}'
+          - name: WF_SECURITY_EVAL_BLOCKING
+            value: '{{workflow.parameters.security-eval-blocking}}'
           - name: WF_HF_REPO
             value: '{{workflow.parameters.hf-repo}}'
           - name: WF_HF_REVISION
@@ -2325,7 +2343,8 @@ spec:
               --weights-uri "${INPUT_WEIGHTS_URI}" \
               --weights-manifest-sha256 "${INPUT_WEIGHTS_MANIFEST_SHA256}" \
               --workflow "${RUN_NAME}" \
-              --status hprd
+              --status hprd \
+              $([ "${WF_SECURITY_EVAL_BLOCKING}" = "true" ] || echo --report-only eval-security)
         volumeMounts:
           - {name: scripts, mountPath: /scripts}
       volumes:

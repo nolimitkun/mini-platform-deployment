@@ -515,3 +515,12 @@ def test_a_variants_weights_never_move(monkeypatch):
     weights_registry(monkeypatch, [{"id": "a1", "name": "v1", "uri": "s3://models/other/xyz"}])
     with pytest.raises(RuntimeError, match="never move"):
         pmp.register_weights("ver", WEIGHTS_CTX)
+
+
+def test_report_only_steps_do_not_block():
+    verdicts = {"scan-model": "pass", "eval-security": "fail", "bench-perf": "pass"}
+    assert pmp.blocking_failures(verdicts) == (["eval-security"], [])
+    assert pmp.blocking_failures(verdicts, "eval-security") == ([], ["eval-security"])
+    # a missing security summary (garak crashed) is reported too; other steps still block
+    verdicts = {"eval-security": "missing", "bench-perf": "fail"}
+    assert pmp.blocking_failures(verdicts, "eval-security") == (["bench-perf"], ["eval-security"])

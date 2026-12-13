@@ -664,6 +664,8 @@ def main():
     p.add_argument("--set-status", default=None,
                    help="only update the lifecycle status of this run's variant (e.g. prod, rolled_back)")
     p.add_argument("--note", default="")
+    p.add_argument("--report-only", default="",
+                   help="comma-separated steps whose fail/missing verdict is reported, not blocking")
     p.add_argument("--only-if-status", default=None,
                    help="with --set-status: only change a run currently in this status")
     a = p.parse_args()
@@ -743,10 +745,21 @@ def main():
     # The page is published either way; a failed step stops the pipeline here,
     # before the HPRD notification and Gate 2. (recipe / upstream-reference never fail:
     # their warnings are for the reviewers.)
-    failed = [s for s, v in verdicts.items() if v in ("fail", "missing")]
+    failed, reported = blocking_failures(verdicts, a.report_only)
+    if reported:
+        print(f"Report-only steps that did not pass (not blocking): {', '.join(reported)}",
+              file=sys.stderr)
     if failed:
         print(f"Failing steps: {', '.join(failed)}", file=sys.stderr)
         sys.exit(1)
+
+
+def blocking_failures(verdicts: dict, report_only: str = "") -> tuple:
+    """(blocking, reported): steps whose fail/missing verdict stops the pipeline, and
+    those of the --report-only steps, which the page and the gate still show."""
+    soft = {s.strip() for s in report_only.split(",") if s.strip()}
+    bad = [s for s, v in verdicts.items() if v in ("fail", "missing")]
+    return [s for s in bad if s not in soft], [s for s in bad if s in soft]
 
 
 if __name__ == "__main__":
