@@ -46,6 +46,12 @@ metadata:
   # the GPU.
   finalizers:
     - resources-finalizer.argocd.argoproj.io
+{{- if $app.preDeleteHooks }}
+    # Argo CD adds these itself to an app whose chart has a pre-delete hook;
+    # listing them keeps self-heal from stripping them again every sync.
+    - pre-delete-finalizer.argocd.argoproj.io
+    - pre-delete-finalizer.argocd.argoproj.io/cleanup
+{{- end }}
 spec:
   project: mini-platform
   sources:
