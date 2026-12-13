@@ -55,6 +55,73 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 ---
 {{- end }}
+{{- with .Values.onboarding }}
+# Model onboarding runs (the registry's registry/onboarding.py): the publisher submits
+# Workflows from the pipeline's model-onboarding template, follows and stops them, and
+# decides a gate as the pipeline's approval sensor, impersonating onboarding-approver
+# (the only identity the pipeline's admission policy lets write approval-* records).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: project-registry-onboarding
+  namespace: {{ .namespace }}
+rules:
+  - apiGroups: [argoproj.io]
+    resources: [workflows]
+    verbs: [get, create, patch]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    resourceNames: [onboarding-approver]
+    verbs: [impersonate]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: project-registry-onboarding
+  namespace: {{ .namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: project-registry-onboarding
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Values.serviceAccount }}
+    namespace: {{ $.Release.Namespace }}
+---
+# A Workflow the registry creates runs the onboarding template with parameters, nothing
+# else: no templates of its own, no other service account, no pod patches.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: project-registry-onboarding-workflows
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [argoproj.io]
+        apiVersions: ["*"]
+        operations: [CREATE]
+        resources: [workflows]
+  validations:
+    - expression: >-
+        request.userInfo.username != 'system:serviceaccount:{{ $.Release.Namespace }}:{{ $.Values.serviceAccount }}'
+        || (has(object.spec.workflowTemplateRef) && object.spec.workflowTemplateRef.name == '{{ .template }}'
+            && !has(object.spec.templates) && !has(object.spec.serviceAccountName)
+            && !has(object.spec.podSpecPatch) && !has(object.spec.entrypoint))
+      message: "the project registry may only run the {{ .template }} WorkflowTemplate, with parameters"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: project-registry-onboarding-workflows
+spec:
+  policyName: project-registry-onboarding-workflows
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: {{ .namespace }}}
+---
+{{- end }}
 {{- with .Values.gatewayModels.argoApp }}
 {{- $app := splitList "/" . }}
 # The publisher may ask Argo CD to refresh the gateway-models Application, and nothing
@@ -170,6 +237,9 @@ spec:
             - {name: GATEWAY_MODELS_BUCKET, value: {{ .Values.gatewayModels.bucket | quote }}}
             - {name: GATEWAY_MODELS_ARGO_APP, value: {{ .Values.gatewayModels.argoApp | default "" | quote }}}
             - {name: GATEWAY_KEYS_MOUNT, value: {{ .Values.gatewayKeys.mount | quote }}}
+            {{- with .Values.onboarding }}
+            - {name: ONBOARDING_NAMESPACE, value: {{ .namespace | quote }}}
+            {{- end }}
             {{- with .Values.ocp }}
             - {name: OCP_URL, value: {{ .url | quote }}}
             - {name: OCP_TOKEN, valueFrom: {secretKeyRef: {name: {{ .tokenSecret }}, key: OCP_API_TOKEN}}}

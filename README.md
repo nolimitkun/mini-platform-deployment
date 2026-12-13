@@ -564,6 +564,15 @@ LLMInferenceService controller) is cluster-wide and deploys no model itself:
 the model onboarding pipeline creates the LLMInferenceServices in `model-hprd`
 and `model-prod`, the namespaces `mini-platform-model-serving` provides.
 
+A model is onboarded by asking the project registry (`registry.test`, the
+Onboarding tab, or `POST /onboarding/<id>` with the workflow's parameters). Once
+the platform team and security approve the request, the registry runs the
+pipeline's `model-onboarding` WorkflowTemplate in `model-onboarding`, and its
+security and prod gates are decided in the registry, never by the requester. The
+registry may only run that template (an admission policy) and records a gate
+decision as the pipeline's approval sensor, `onboarding-approver`
+(`minikube/gitops/project-registry/templates/registry.yaml`).
+
 ## Accessing Services
 
 ### Via ingress

@@ -1,6 +1,6 @@
 # The registry API, the publisher and the one-off import, all one image
 # (github.com/nolimitkun/project-registry). Design: nolimitkun/project-registry docs/design.md.
-image: ghcr.io/nolimitkun/project-registry:sha-fc0e6efdab14eee7ab2380d2ffd3e1578f082ec3
+image: ghcr.io/nolimitkun/project-registry:sha-59316c73e970fa4466784ad1117a4b3253560faa
 
 # DATABASE_URL, from Vault (project-registry-db), for project-registry-postgresql.
 databaseSecret: project-registry-db
@@ -135,6 +135,13 @@ usage:
 # The registry applies the catalog's listed MCP servers (mcpServers) and its
 # registered agents to agentregistry after each publish and every hour.
 agentregistryUrl: http://agentregistry.mini-platform.svc.cluster.local:12121
+
+# Model onboarding requests (onboarding records): the publisher runs the pipeline's
+# WorkflowTemplate in this namespace and decides its gates as onboarding-approver.
+# Unset: requests can be filed and approved, but nothing runs them.
+onboarding:
+  namespace: model-onboarding
+  template: model-onboarding
 
 # First load of an empty registry (an Argo CD PostSync hook; does nothing once
 # it has records): its latest snapshot, or else files/seed.yaml on a new
