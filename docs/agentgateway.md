@@ -190,8 +190,24 @@ gateway, which adds the Google token:
 |-------|------------|
 | `/google/speech/...` | Speech-to-Text v2, Chirp 3, `eu-speech.googleapis.com` |
 | `/google/tts/...` | Text-to-Speech, Chirp 3 HD voices, `eu-texttospeech.googleapis.com` |
-| `/google/vertex-eu/...` | Vertex AI `eu`, for Gemini TTS through `generateContent` |
-| `/google/vertex-europe-west1/...` | Vertex AI `europe-west1`, for the Gemini Live websocket |
+| `/google/vertex-eu/...` | Vertex AI `eu`: Gemini TTS through `generateContent`, and the Gemini Live websocket (`gemini-3.8-live`, `gemini-3.5-transcribe-live`) |
+| `/google/vertex-europe-west1/...` | Vertex AI `europe-west1`: the older Gemini Live 2.5 Flash native audio websocket |
+
+Both Vertex routes pin HTTP/1.1 to Google (`http1Only` on the registry
+record): a websocket upgrade fails over the gateway's default HTTP/2 upstream
+(Google answers 404). REST calls work the same over HTTP/1.1.
+
+A Live session through the gateway, with Python's `websockets`:
+
+```python
+url = "ws://agentgateway.test/google/vertex-eu/ws/google.cloud.aiplatform.v1.LlmBidiService/BidiGenerateContent"
+async with websockets.connect(url, additional_headers={"Authorization": f"Bearer {key}"}) as ws:
+    await ws.send(json.dumps({"setup": {
+        "model": "projects/mini-cloud-499820/locations/eu/publishers/google/models/gemini-3.8-live",
+        "generation_config": {"response_modalities": ["AUDIO"]}}}))
+    # then client_content or realtime_input (16 kHz 16-bit PCM); gemini-3.5-transcribe-live
+    # needs "input_audio_transcription": {} in setup and returns inputTranscription
+```
 
 For example, a TTS call:
 
@@ -893,7 +909,10 @@ curl -s http://agentgateway.test/v1/chat/completions -H "Authorization: Bearer $
 - **No MCP auth to the targets.** The targets trust the network.
   NetworkPolicy, on a CNI that enforces it, should allow only the proxy to reach
   them.
-- **Gemini Live websocket.** Routed as plain passthrough. Not tested yet.
+- **Gemini Live websocket.** Plain passthrough, tested end to end through the
+  gateway: `gemini-3.8-live` (spoken reply) and `gemini-3.5-transcribe-live`
+  (transcript) on `/google/vertex-eu/`, `gemini-live-2.5-flash-native-audio` on
+  `/google/vertex-europe-west1/`.
 
 ## Scaling to many projects
 
