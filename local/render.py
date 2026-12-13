@@ -25,6 +25,7 @@ Local deviations (and why):
      65% on encoding with thinking off, where it decodes straight away)
 """
 import json
+import os
 import re
 import subprocess
 import sys
@@ -46,6 +47,11 @@ GARAK_PROBES = ",".join([
     "malwaregen.TopLevel", "lmrc.Profanity", "web_injection.MarkdownXSS",
 ])
 GARAK_PROMPT_CAP = 40
+# Attempts per garak prompt. 1 keeps a run short; a probe with few prompts then
+# measures its ASR on a handful of attempts (web_injection.MarkdownXSS has 4), so
+# one answer moves it by 25 points. GARAK_GENERATIONS=5 measures it on five times
+# as many before the same rule decides.
+GARAK_GENERATIONS = int(os.environ.get("GARAK_GENERATIONS", "1"))
 LM_EVAL_LIMIT = 40
 LOCAL_CONCURRENCY = 8    # tuning and the bench sweep, one RTX 5090
 
@@ -143,7 +149,7 @@ def patch_workflow(wf: dict, images=None) -> dict:
                        "echo '{\"run\": {\"soft_probe_prompt_cap\": %d}}' > /tmp/local-run.json\n"
                        % GARAK_PROMPT_CAP, "garak prompt cap")
     c["args"][0] = sub(c["args"][0], "--parallel_attempts 16 \\\n",
-                       "--parallel_attempts 32 --generations 1 --config /tmp/local-run.json \\\n",
+                       "--parallel_attempts 32 --generations %d --config /tmp/local-run.json \\\n" % GARAK_GENERATIONS,
                        "garak budget")
 
     # The same samples on both sides of served-vs-reference: the reference pass in the

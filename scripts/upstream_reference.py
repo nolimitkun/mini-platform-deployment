@@ -291,6 +291,8 @@ def cmd_bench(a):
                "--num-warmups", str(p["conc"]), "--percentile-metrics", "ttft,tpot,itl,e2el",
                "--metric-percentiles", "50,99", "--save-result", "--result-dir", str(out),
                "--result-filename", f"{name}.json"]
+        if a.trust_remote_code:              # allow-remote-code: the model's tokenizer is its own code
+            cmd.append("--trust-remote-code")
         print("+", " ".join(cmd), flush=True)
         rc = subprocess.run(cmd).returncode
         f = out / f"{name}.json"
@@ -341,6 +343,8 @@ def main():
     b.add_argument("--model", required=True)
     b.add_argument("--tokenizer", required=True)
     b.add_argument("--warn-ratio", type=float, default=0.8)
+    b.add_argument("--trust-remote-code", action="store_true",
+                   help="load the tokenizer's own code (only with allow-remote-code)")
     b.add_argument("--out-dir", default="/out")
     a = p.parse_args()
     {"fetch": cmd_fetch, "compare-eval": cmd_compare_eval, "bench": cmd_bench}[a.cmd](a)

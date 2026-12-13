@@ -304,6 +304,11 @@ def run_bench(args, result_file: Path) -> dict:
         cmd += ["--dataset-name", "random",
                 "--random-input-len", str(args.input_len),
                 "--random-output-len", str(args.output_len)]
+    if (getattr(args, "fixed", None) or {}).get("trust-remote-code"):
+        # the server runs the model's own tokenizer code (an audited exception,
+        # allow-remote-code); the client must load the same tokenizer, or a model whose
+        # chat template lives in that code has none and every prompt fails
+        cmd.append("--trust-remote-code")
     subprocess.run(cmd, check=True, timeout=args.bench_timeout)
     return json.loads(result_file.read_text())
 

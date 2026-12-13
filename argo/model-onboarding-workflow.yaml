@@ -2107,6 +2107,8 @@ spec:
             value: '{{workflow.outputs.parameters.weights-path}}'
           - name: WF_UPSTREAM_PERF_WARN_RATIO
             value: '{{workflow.parameters.upstream-perf-warn-ratio}}'
+          - name: WF_ALLOW_REMOTE_CODE
+            value: '{{workflow.parameters.allow-remote-code}}'
         args:
           # `vllm bench serve` deps (vllm[bench] extra) without reinstalling vllm, as in tune-vllm
           - |
@@ -2118,6 +2120,7 @@ spec:
               --model "${OUT_MODEL_ID}" \
               --tokenizer /weights/"${OUT_WEIGHTS_PATH}" \
               --warn-ratio "${WF_UPSTREAM_PERF_WARN_RATIO}" \
+              $([ "${WF_ALLOW_REMOTE_CODE}" = "true" ] && echo --trust-remote-code) \
               --out-dir /out
         volumeMounts:
           - {name: weights, mountPath: /weights, readOnly: true}

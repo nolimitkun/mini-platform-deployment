@@ -327,3 +327,18 @@ def test_serving_config_reaches_every_start(tmp_path, monkeypatch):
     args = shlex.split(next(e["value"] for e in applied["spec"]["template"]["containers"][0]["env"]
                             if e["name"] == "VLLM_ADDITIONAL_ARGS"))
     assert "--enforce-eager" in args and "--max-num-seqs" in args
+
+
+@pytest.mark.parametrize("fixed,trusted", [({"trust-remote-code": True}, True), ({}, False)])
+def test_bench_loads_the_tokenizer_as_the_server_does(tmp_path, monkeypatch, fixed, trusted):
+    # a model whose chat template lives in its own tokenizer code (Qwen4) has no template
+    # in a client that doesn't run that code: every benchmark prompt failed
+    ran = []
+    monkeypatch.setattr(tv.subprocess, "run", lambda cmd, **kw: ran.append(cmd))
+    out = tmp_path / "r.json"
+    out.write_text("{}")
+    a = args(tmp_path, model_path="/weights/m", base_url="http://gw/m", request_rate="inf",
+             max_concurrency=8, dataset_path=None, input_len=10, output_len=10,
+             bench_timeout=5, fixed=fixed)
+    tv.run_bench(a, out)
+    assert ("--trust-remote-code" in ran[0]) is trusted
