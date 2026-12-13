@@ -59,12 +59,27 @@ tempo:
           - span-metrics
           - local-blocks
 
+  # 1Gi OOMKilled the pod once compaction and retention ran over a large
+  # blocklist (40k blocks after a corrupt block stopped the poller for a month).
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 512Mi
     limits:
-      memory: 1Gi
+      memory: 4Gi
+
+  # /ready answers 503 until the ingester joins its ring and can stall while the
+  # poller or compactor is busy; the chart's 3 x 5 s liveness killed a healthy
+  # pod that way (1,800+ restarts). Liveness now allows two minutes.
+  livenessProbe:
+    httpGet:
+      path: /ready
+      port: 3200
+    initialDelaySeconds: 60
+    periodSeconds: 15
+    timeoutSeconds: 10
+    failureThreshold: 8
+    successThreshold: 1
 
 persistence:
   enabled: true

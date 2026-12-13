@@ -47,6 +47,7 @@ applications:
     valuesFile: minikube/values/vault-secrets-operator-values.yaml
     resourcesFile: minikube/values/vault-secrets-operator-resources.yaml
     wave: "-4"
+    preDeleteHooks: true    # the chart's pre-delete controller cleanup
   # CRDs only, in their own release ahead of every workload wave so the Agent,
   # ModelConfig, and MCPServer types exist before the kagent release below
   # creates instances of them.
