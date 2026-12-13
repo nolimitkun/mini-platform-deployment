@@ -378,6 +378,17 @@ applications:
     # Before agentgateway-config, which had these objects until 2026-11-14 (an
     # existing cluster upgrades as README "Upgrading to gateway-models" says).
     wave: "0"
+  # A project's resources (its record's resources: a Langfuse project, a bucket):
+  # the Secrets with their credentials and the Jobs that create them. The project
+  # registry publishes the chart (the policy's charts/project-resources) next to
+  # gateway-models; this follows the newest version. After Langfuse and MinIO.
+  project-resources:
+    helmRepo: http://minio.mini-platform.svc.cluster.local:9000/gateway-models
+    chart: project-resources
+    chartVersion: "*"
+    valuesFile: minikube/values/project-resources-values.yaml
+    releaseName: project-resources
+    wave: "0"
   agentgateway-config:
     chartPath: minikube/gitops/agentgateway-config
     valuesFile: minikube/gitops/agentgateway-config/values.yaml

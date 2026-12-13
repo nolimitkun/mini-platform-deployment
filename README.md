@@ -564,6 +564,15 @@ LLMInferenceService controller) is cluster-wide and deploys no model itself:
 the model onboarding pipeline creates the LLMInferenceServices in `model-hprd`
 and `model-prod`, the namespaces `mini-platform-model-serving` provides.
 
+A project's tools are asked for in its registry record too (`resources`: a Langfuse
+project, a MinIO bucket `project-<id>`, Keycloak groups `project-<id>-owners` and
+`-members`). The registry writes their credentials to Vault (`project-resources/<id>`,
+Secret `<id>-project-resources` in `mini-platform`), publishes the
+`project-resources` chart that creates them (the `project-resources` application),
+and keeps the groups through its own Keycloak client, `project-registry-groups`. A
+tool dropped goes after 7 days; a bucket and a Langfuse project's data are left for
+a person to delete.
+
 A model is onboarded by asking the project registry (`registry.test`, the
 Onboarding tab, or `POST /onboarding/<id>` with the workflow's parameters). Once
 the platform team and security approve the request, the registry runs the

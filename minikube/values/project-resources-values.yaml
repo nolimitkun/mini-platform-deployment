@@ -1,0 +1,21 @@
+# A project's resources (the project-resources application): a chart the project
+# registry publishes to its Helm repository in MinIO with the projects as its values
+# (nolimitkun/project-registry policy/charts/project-resources). These are the
+# platform's own settings it needs; the projects come with the chart.
+vault:
+  vaultAuthRef: default
+  mount: mini-platform
+  path: project-resources
+langfuse:
+  image: langfuse/langfuse:3.174.1        # as langfuse-values.yaml
+  organizationId: mini-platform
+  database:
+    host: langfuse-postgresql
+    name: postgres_langfuse
+    username: postgres
+    credentialsSecret: langfuse-postgresql
+    passwordKey: password
+  saltSecret: {name: langfuse-app-secrets, key: salt}
+minio:
+  url: http://minio.mini-platform.svc.cluster.local:9000
+  rootSecret: {name: minio-root-credentials, userKey: rootUser, passwordKey: rootPassword}

@@ -380,6 +380,10 @@ kv_put mini-platform/keycloak-registry-users \
   SSO_SECURITY_REVIEWER_PASSWORD="$(rand_b64)" \
   SSO_COST_OWNER_PASSWORD="$(rand_b64)"
 
+# The project registry's Keycloak client for projects' groups (project-registry-groups).
+kv_put mini-platform/keycloak-registry-groups \
+  REGISTRY_GROUPS_CLIENT_SECRET="$(rand_b64)"
+
 # MinIO accounts for the OPA policy bundles: the project registry writes them,
 # OPA reads them. The writer's account is named ocp from when OPA Control Plane
 # built these bundles; the name stays so existing credentials keep working
