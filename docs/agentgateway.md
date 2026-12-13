@@ -83,7 +83,7 @@ Outside the cluster, the same endpoints are at `http://agentgateway.test`.
 | Model | Where | Placement |
 |-------|-------|-----------|
 | `qwen3.6-27b` | vLLM on the local GPU | `onprem` |
-| `gemini-4-argon`, `gemini-3.8-flash`, `gemini-3.5-flash`, `gemini-3.5-flash-lite` | Vertex AI `eu`, through `aiplatform.eu.rep.googleapis.com` and the VPN | `gcp` |
+| `gemini-4-neon`, `gemini-4-argon`, `gemini-4-hydrogen` | Vertex AI `eu`, through `aiplatform.eu.rep.googleapis.com` and the VPN | `gcp` |
 | `deepseek-v4-pro` | `api.deepseek.com` over the internet | `external` |
 
 The names are the ones LiteLLM used, so no client had to rename a model.
@@ -257,7 +257,7 @@ owner: platform team
 data_class: internal            # caps placement (see below)
 placement: [onprem]             # optional; may only narrow the class
 models:
-  allow: ["gemini-3.5-*"]       # optional, default ["*"]; globs over catalog names
+  allow: ["gemini-4-*"]         # optional, default ["*"]; globs over catalog names
 routing: cheapest               # optional, for model "auto": cheapest | fastest | semantic | fixed:<model>
 limits:                         # optional; shared by all the project's keys
   requests_per_minute: 60
@@ -615,7 +615,7 @@ separate bundle doesn't work either: OPA's readiness waits for every bundle,
 so a missing rankings bundle would make OPA unready and the gateway refuse
 everything.
 
-Catalog prices are the rates agentgateway v1.7.0's built-in price table bills
+Catalog prices are the rates agentgateway v1.8.1's built-in price table bills
 in USD per million tokens, checked against its cost metrics. On-prem models have
 no per-token charge, so `cheapest` picks `qwen3.6-27b` whenever a project may
 use it.
@@ -873,7 +873,7 @@ KEY=$(vault kv get -field=admin mini-platform/agentgateway-client-keys)
 curl -s http://agentgateway.test/v1/models -H "Authorization: Bearer $KEY" | jq -r '.data[].id'
 curl -s http://agentgateway.test/v1/chat/completions -H "Authorization: Bearer $KEY" \
   -H 'content-type: application/json' \
-  -d '{"model":"gemini-3.5-flash-lite","messages":[{"role":"user","content":"hi"}]}'
+  -d '{"model":"gemini-4-hydrogen","messages":[{"role":"user","content":"hi"}]}'
 ```
 
 | Check | Expected |

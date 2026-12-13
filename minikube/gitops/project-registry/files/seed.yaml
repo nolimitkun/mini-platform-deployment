@@ -93,13 +93,13 @@ catalog:
     tasks:
       code:
       - deepseek-v4-pro
-      - gemini-3.8-flash
+      - gemini-4-hydrogen
       - qwen3.6-27b
       general:
-      - gemini-3.5-flash-lite
+      - gemini-4-hydrogen
       - qwen3.6-27b
       reasoning:
-      - gemini-4-argon
+      - gemini-4-neon
       - deepseek-v4-pro
       - qwen3.6-27b
 exception:
@@ -139,32 +139,25 @@ model:
       output: 1.98
     provider: Deepseek
     secretRef: agentgateway-deepseek
-  gemini-3.5-flash:
-    placement: gcp
-    price:
-      input: 1.5
-      output: 9
-    provider: VertexAI
-    region: eu
-  gemini-3.5-flash-lite:
-    placement: gcp
-    price:
-      input: 0.3
-      output: 2.5
-    provider: VertexAI
-    region: eu
-  gemini-3.8-flash:
-    placement: gcp
-    price:
-      input: 0.75
-      output: 3.75
-    provider: VertexAI
-    region: eu
   gemini-4-argon:
     placement: gcp
     price:
       input: 2
       output: 10
+    provider: VertexAI
+    region: eu
+  gemini-4-hydrogen:
+    placement: gcp
+    price:
+      input: 1.5
+      output: 7.5
+    provider: VertexAI
+    region: eu
+  gemini-4-neon:
+    placement: gcp
+    price:
+      input: 3
+      output: 15
     provider: VertexAI
     region: eu
   qwen3.6-27b:
