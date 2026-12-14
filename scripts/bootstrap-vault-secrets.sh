@@ -352,15 +352,12 @@ kv_put mini-platform/holmes-api \
 # imported its seed.
 
 # Self-hosted model serving (minikube/gitops/model-serving). The vLLM key every
-# LLMInferenceService starts with and the gateway sends upstream; and the two
-# MinIO accounts of the weight store (minio-values.yaml): the pipeline's, which
-# publishes weights and owns its buckets, under the field names its workflow
-# reads, and vLLM's read-only one, under the names the AWS SDKs read.
+# LLMInferenceService starts with and the gateway sends upstream; and vLLM's
+# read-only MinIO account on the weight store (minio-values.yaml), under the
+# names the AWS SDKs read. The pipeline's account is the project registry's
+# (project model-onboarding's bucket and its grants).
 kv_put mini-platform/model-serving-key \
   key="$(rand_b64)"
-kv_put mini-platform/minio-model-onboarding \
-  access-key=model-onboarding \
-  secret-key="$(rand_b64)"
 kv_put mini-platform/minio-model-serving \
   AWS_ACCESS_KEY_ID=model-serving \
   AWS_SECRET_ACCESS_KEY="$(rand_b64)"
