@@ -18,7 +18,6 @@ local/
 |---|---|
 | `registry.internal` | `registry:2` with TLS (local CA), node `/etc/hosts` + `certs.d` |
 | `minio.internal:9000` | the platform's MinIO (CoreDNS rewrite) |
-| `model-registry.internal` (https) | Kubeflow Model Registry + nginx TLS proxy |
 | `judge-model.internal` | judge stub (token overlap score, NOT a real judge) |
 | notify webhook | echo server, logs are the notifications |
 | docs repo | `git daemon` with a bare repo |

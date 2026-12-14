@@ -14,7 +14,7 @@
 - [选型](#选型)
 - [各阶段设计](#各阶段设计)
 - [信任链与安全原则](#信任链与安全原则)
-- [模型页与 Registry](#模型页与-registry)
+- [模型页](#模型页)
 - [项目结构](#项目结构)
 - [部署与运行](#部署与运行)
 - [落地清单](#落地清单)
@@ -97,7 +97,7 @@ flowchart TD
 | 安全评测 | **garak**（固定 0.17.0） | 面向模型 endpoint 的漏洞扫描，CLI 易集成 | 应用层用 Promptfoo；多轮攻击用 Giskard / DeepTeam |
 | 智能评测 | **lm-evaluation-harness** + 内部领域评测集 | 业界事实标准，结果可与公开分数对照；领域集用内部 judge 打分 | Inspect、lighteval |
 | 模型扫描 | **`scan_model.py` + modelscan** | 覆盖 pickle、remote code、chat template 注入、完整性、license | — |
-| Registry | **Kubeflow Model Registry** | OpenShift AI 自带，与 KServe 打通 | MLflow（指标对比 UI 更强） |
+| 模型信息 | **S3 上的模型页（`index.json`）+ 项目 registry 门户** | 模型信息集中在项目 registry，不再另建一个模型注册表 | Kubeflow Model Registry、MLflow |
 
 ---
 
@@ -256,7 +256,7 @@ vLLM 项目每晚用 [vllm-project/perf-eval](https://github.com/vllm-project/pe
 
 ---
 
-## 模型页与 Registry
+## 模型页
 
 **身份分两层：**
 
@@ -288,7 +288,7 @@ s3://<bucket>/model-pages/<slug>/
 }
 ```
 
-**页面内容**：身份与来源、各 step 判定结论、调优后的 serving 配置、各类指标与发现、证据链接、生命周期事件、运行历史。页面渲染成 Markdown，以 PR 形式提交到文档仓库。
+**页面内容**：身份与来源、发布的权重、各 step 判定结论、调优后的 serving 配置、各类指标与发现、证据链接、生命周期事件、运行历史。项目 registry 的门户直接读 `index.json` 展示模型页（Onboarding 的 run 和 Catalog 里的 KServe 模型都有 model page 链接）；页面也渲染成 Markdown 推到文档仓库。
 
 **生命周期**：`hprd` → `prod` / `rolled_back` / `withdrawn`（失败或被拒，HPRD 已下线）/ `superseded`（被同一模型的新 prod 版本取代），由 pipeline 写入，不允许手工修改。
 
@@ -413,7 +413,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] 工作卷 PVC（参数 `weights-pvc-rw`，默认 `model-weights-rw`）及其 RWX 存储类：模板不指定存储类，由 PVC 决定
 - [ ] `networkpolicy.yaml` 中的网段和 DNS 选择器；如果出网必须走代理，替换 `0.0.0.0/0`
 - [ ] `kustomization.yaml` 中的 `gpu-pool-limits` 和内部 PyPI 地址
-- [ ] Secrets：平台提供 `gateway-key`、`s3-creds`（及 serving 侧的 `model-weights-s3`、`model-serving-key`）；自备 `hf-token`、`model-registry-token`、`docs-repo`、`notify-webhook`
+- [ ] Secrets：平台提供 `gateway-key`、`s3-creds`（及 serving 侧的 `model-weights-s3`、`model-serving-key`）；自备 `hf-token`、`docs-repo`、`notify-webhook`
 - [ ] `artifacts-bucket` 参数必须是 Argo 默认 artifact 仓库的 bucket
 
 **对照锁定版本核对**
@@ -422,7 +422,6 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] GuideLLM 0.8 的 CLI 和报告字段路径
 - [ ] garak probe 名称、generator 配置格式、`report.jsonl` 字段
 - [ ] lm-eval 任务名（`lm_eval --tasks list`），以及 `lm_eval_scores.py` 中每个任务的指标名
-- [ ] Kubeflow Model Registry API 路径（脚本按 v1alpha3 编写）
 - [ ] Argo 是否支持在互斥锁 / 信号量名称中使用参数模板
 - [ ] compat-check 中 `ModelRegistry.get_supported_archs()` 的可用性
 
@@ -446,8 +445,8 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - **AI-BOM**：CycloneDX ML-BOM 尚未生成。
 - **index.json 并发写**：靠同一模型的互斥锁保证；建议在 bucket 上开启 versioning 和 Object Lock。发布重试按 workflow 去重，保留原时间和生命周期状态；原始证据与 envelope 用 conditional create + SHA256 校验，不能覆盖。单个原始评测证据文件上限 5 GiB（权重走 `publish_weights.py` 的分片上传，不受影响）。
 - **Gate 审批记录**：已作为 artifact 输出，但尚未渲染到模型页上。
-- **生命周期**：失败、被拒或超时的 run，如果已经发布过模型页，exit handler 会把它标记为 `withdrawn`（只覆盖 `hprd` 状态，不会改掉 `rolled_back`）。Registry 按 variant 记录状态，而同一个 variant 可能对应多次 run，所以 variant 的状态从它所有 run 的状态推算：只要有一次是 prod，就是 prod。成功的 run 会发一条通知。
-- **权重登记**：每个 ModelVersion 带一个 ModelArtifact（`model-artifact`，按 variant 命名）：`uri` 是发布的权重 `s3://models/<repo>/<revision>`，`manifest_sha256` 是 `SHA256SUMS` 的 sha256，一个哈希锁定所有文件，可以拿 registry 的记录去对象存储核对。重跑只更新这条记录；同一个 variant 的权重地址变了直接失败。
+- **生命周期**：失败、被拒或超时的 run，如果已经发布过模型页，exit handler 会把它标记为 `withdrawn`（只覆盖 `hprd` 状态，不会改掉 `rolled_back`）。成功的 run 会发一条通知。
+- **权重登记**：每次 run 在 `index.json` 里记录发布的权重：`weights.uri` 是 `s3://models/<repo>/<revision>`，`weights.manifest_sha256` 是 `SHA256SUMS` 的 sha256，一个哈希锁定所有文件，可以拿它去对象存储核对。
 - **日志**：podGC 会删除执行成功的 pod，所以开启了 `archiveLogs`，把主容器日志存进 artifact 仓库。
 - **调优质量抽检**：最优配置开了 fp8 KV 时，目前靠 HPRD 与参考评测的对比发现问题，没有在调优阶段单独抽检。
 

@@ -2254,8 +2254,8 @@ spec:
         artifacts: [{name: bench, path: /out, optional: true}]
 
     # Collects every step's output, normalises it into the common envelope,
-    # stores it append-only in S3, registers the variant in the model registry
-    # and opens a PR with the rendered page in the docs repo.
+    # stores it append-only in S3 (the project registry's portal shows it from there)
+    # and pushes the rendered page to the docs repo.
     # Inputs are optional: a failed eval may not have produced every file.
     # Exits non-zero if any step verdict is "fail" (after publishing).
     - name: publish-model-page
@@ -2300,13 +2300,6 @@ spec:
               secretKeyRef:
                 name: s3-creds
                 key: secret-key
-          - name: MODEL_REGISTRY_URL
-            value: https://model-registry.internal
-          - name: MODEL_REGISTRY_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: model-registry-token
-                key: token
           - name: DOCS_REPO_URL
             valueFrom:
               secretKeyRef:
@@ -2479,7 +2472,7 @@ spec:
               assert ms < MAX_MS + 64 * 100, f"too slow: {ms:.0f} ms for {p!r}"
               print(f"ok {ms:.0f} ms: {text[:80]!r}")
           print("smoke test passed")
-    # Lifecycle status update on the model page + registry (prod, rolled_back...).
+    # Lifecycle status update on the model page (prod, rolled_back...).
     # fail-after=true makes the step fail once the status is recorded, so a
     # rollback still ends the workflow as Failed (and triggers the exit handler).
     - name: set-model-status
@@ -2515,13 +2508,6 @@ spec:
               secretKeyRef:
                 name: s3-creds
                 key: secret-key
-          - name: MODEL_REGISTRY_URL
-            value: https://model-registry.internal
-          - name: MODEL_REGISTRY_TOKEN
-            valueFrom:
-              secretKeyRef:
-                name: model-registry-token
-                key: token
           - name: DOCS_REPO_URL
             valueFrom:
               secretKeyRef:

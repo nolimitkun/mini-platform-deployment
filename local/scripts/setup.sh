@@ -34,7 +34,7 @@ if [[ ! -f "$CA/ca.crt" ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=onboarding-local-ca" \
     -keyout "$CA/ca.key" -out "$CA/ca.crt" 2>/dev/null
 fi
-for host in registry.internal model-registry.internal; do
+for host in registry.internal; do
   if [[ ! -f "$CA/$host.crt" ]]; then
     openssl req -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout "$CA/$host.key" -out "$CA/$host.csr" 2>/dev/null
     openssl x509 -req -in "$CA/$host.csr" -CA "$CA/ca.crt" -CAkey "$CA/ca.key" -CAcreateserial -days 365 \
@@ -56,11 +56,7 @@ kubectl create namespace "$INFRA_NS" --dry-run=client -o yaml | kubectl apply -f
 kubectl apply -f "$LOCAL/infra/onboarding-rbac.yaml"
 kubectl -n "$INFRA_NS" create secret tls registry-tls \
   --cert "$CA/registry.internal.crt" --key "$CA/registry.internal.key" --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n "$INFRA_NS" create secret tls model-registry-tls \
-  --cert "$CA/model-registry.internal.crt" --key "$CA/model-registry.internal.key" --dry-run=client -o yaml | kubectl apply -f -
 kubectl apply -f "$LOCAL/infra/registry.yaml" -f "$LOCAL/infra/stubs.yaml" -f "$LOCAL/infra/judge.yaml"
-kubectl apply -k "$LOCAL/infra/model-registry"
-kubectl apply -k "$LOCAL/infra/model-registry-ui"
 # approval sensor identity + admission policy on approval-* records; read-only Argo UI
 kubectl apply -f "$LOCAL/infra/approval-rbac.yaml" -f "$LOCAL/infra/argo-server-readonly.yaml"
 
@@ -99,7 +95,6 @@ log "CoreDNS rewrites for *.internal"
 declare -A REWRITES=(
   [minio.internal]="minio.$PLATFORM_NS.svc.cluster.local"
   [registry.internal]="registry.$INFRA_NS.svc.cluster.local"
-  [model-registry.internal]="model-registry-tls.$INFRA_NS.svc.cluster.local"
   [judge-model.internal]="judge-model.$INFRA_NS.svc.cluster.local"
 )
 corefile="$(kubectl -n kube-system get configmap coredns -o jsonpath='{.data.Corefile}')"
@@ -192,7 +187,6 @@ secret() {  # ns name key=value...
   kubectl -n "$ns" create secret generic "$name" "${args[@]}" --dry-run=client -o yaml | kubectl apply -f -
 }
 secret "$WF_NS" hf-token token=""          # public model; a fake token would make HF answer 401
-secret "$WF_NS" model-registry-token token="$(rand)"
 secret "$WF_NS" docs-repo url="git://docs-git.$INFRA_NS.svc.cluster.local/docs.git"
 secret "$WF_NS" notify-webhook url="http://notify-webhook.$INFRA_NS.svc.cluster.local/"
 
@@ -208,7 +202,7 @@ log "Pipeline (rendered base + local deviations)"
 kubectl -n "$WF_NS" apply -f "$BUILD/onboarding.yaml"
 
 log "Waiting for stand-in services"
-for d in notify-webhook judge-model docs-git model-registry-deployment model-registry-db model-registry-tls-proxy model-registry-ui; do
+for d in notify-webhook judge-model docs-git; do
   kubectl -n "$INFRA_NS" rollout status "deploy/$d" --timeout=300s
 done
 echo "setup complete"

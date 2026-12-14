@@ -2,7 +2,7 @@
 #
 # Every workflow pod carries app=model-onboarding (spec.podMetadata).
 # Default: egress only to the cluster and the internal network (registry, S3,
-# model registry, judge model, HPRD/prod services, Git, webhook relay).
+# judge model, HPRD/prod services, Git, webhook relay).
 # Only pods labelled egress=internet (download-model, sync-runtime, recipe-reference,
 # upstream-reference) may also reach the internet, and in a bank that should go through the egress proxy:
 # replace 0.0.0.0/0 below with the proxy's address if direct egress is closed.
@@ -30,7 +30,7 @@ spec:
         - {protocol: TCP, port: 5353}
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
-    # in-cluster services (HPRD/prod model endpoints, model registry, MinIO, judge model)
+    # in-cluster services (HPRD/prod model endpoints, MinIO, judge model)
     - to:
         - namespaceSelector: {}
     # internal network (internal registry, S3, Git, webhook relay...)

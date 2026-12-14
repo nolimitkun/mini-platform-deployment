@@ -1,8 +1,0 @@
-# Kubeflow Model Registry (kubeflow/hub v0.3.17, postgres overlay) + an nginx TLS
-# proxy, so https://model-registry.internal works as publish_model_page.py expects.
-apiVersion: kustomize.config.k8s.io/v1beta1
-kind: Kustomization
-namespace: onboarding-infra
-resources:
-  - https://github.com/kubeflow/hub//manifests/kustomize/overlays/postgres?ref=v0.3.17
-  - tls-proxy.yaml

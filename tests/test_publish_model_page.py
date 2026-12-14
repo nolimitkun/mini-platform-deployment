@@ -80,7 +80,6 @@ def status_ctx(monkeypatch, runs):
     objects = {} if runs is None else {"p/index.json": json.dumps({"runs": runs})}
     s3 = FakeS3(objects)
     monkeypatch.setattr(pmp.boto3, "client", lambda *a, **k: s3)
-    monkeypatch.delenv("MODEL_REGISTRY_URL", raising=False)
     return {**CTX, "model_slug": "s", "variant_id": "computed"}, s3
 
 
@@ -101,111 +100,11 @@ def test_set_status_is_noop_without_a_published_page(monkeypatch):
     assert s3.objects == {}
 
 
-def test_variant_shared_by_runs_keeps_its_live_status():
-    # same variant (weights/runtime/config/GPU) onboarded twice: run 1 failed, run 2 in prod
-    index = {"runs": [{"workflow": "run1", "variant_id": "v", "status": "withdrawn"},
-                      {"workflow": "run2", "variant_id": "v", "status": "prod"}]}
-    assert pmp.variant_status(index, "v", "withdrawn") == "prod"
-    index["runs"][1]["status"] = "rolled_back"
-    assert pmp.variant_status(index, "v", "rolled_back") == "rolled_back"
-
-
-def test_inactive_variant_uses_latest_transition_even_for_an_older_run():
-    index = {"runs": [{"workflow": "old-prod", "variant_id": "v", "status": "superseded"},
-                      {"workflow": "candidate", "variant_id": "v", "status": "withdrawn"}],
-             "events": [{"variant_id": "v", "status": "withdrawn"},
-                        {"variant_id": "v", "status": "superseded"}]}
-    assert pmp.variant_status(index, "v", "hprd") == "superseded"
-
-
 def test_new_prod_release_supersedes_the_previous_one(monkeypatch):
     ctx, s3 = status_ctx(monkeypatch, [{"workflow": "old", "variant_id": "v", "status": "prod"},
                                        {"workflow": "wf", "variant_id": "v", "status": "hprd"}])
     index = pmp.set_status(ctx, "prod", "")
     assert [r["status"] for r in index["runs"]] == ["superseded", "prod"]
-
-
-def registry(monkeypatch, variants):
-    versions = {v: {"id": v, "customProperties": pmp.props({"lifecycle_status": status,
-                                                          "verdict.eval-security": "pass"})}
-                for v, status in variants.items()}
-    calls = []
-    monkeypatch.setenv("MODEL_REGISTRY_URL", "https://registry.test")
-    monkeypatch.setattr(pmp, "find_registered_model", lambda name: {"id": "rm"})
-    monkeypatch.setattr(pmp, "find_version", lambda rm, name: versions.get(name))
-
-    def call(method, path, body):
-        assert method == "PATCH"
-        calls.append(path)
-        versions[path.rsplit("/", 1)[-1]]["customProperties"] = body["customProperties"]
-
-    monkeypatch.setattr(pmp, "registry_call", call)
-    return versions, calls
-
-
-def test_registry_patches_superseded_and_promoted_variants(monkeypatch):
-    ctx, _ = status_ctx(monkeypatch, [{"workflow": "old", "variant_id": "old", "status": "prod"},
-                                     {"workflow": "wf", "variant_id": "new", "status": "hprd"}])
-    versions, calls = registry(monkeypatch, {"old": "prod", "new": "hprd"})
-    pmp.set_status(ctx, "prod", "passed smoke test")
-    assert set(calls) == {"/model_versions/old", "/model_versions/new"}
-    assert versions["old"]["customProperties"]["lifecycle_status"]["string_value"] == "superseded"
-    assert versions["new"]["customProperties"]["lifecycle_status"]["string_value"] == "prod"
-    assert all(v["customProperties"]["verdict.eval-security"]["string_value"] == "pass"
-               for v in versions.values())
-
-
-def test_registry_shared_variant_is_patched_once_and_remains_prod(monkeypatch):
-    ctx, _ = status_ctx(monkeypatch, [{"workflow": "old", "variant_id": "v", "status": "prod"},
-                                     {"workflow": "wf", "variant_id": "v", "status": "hprd"}])
-    versions, calls = registry(monkeypatch, {"v": "prod"})
-    pmp.set_status(ctx, "prod", "passed smoke test")
-    assert calls == ["/model_versions/v"]
-    assert versions["v"]["customProperties"]["lifecycle_status"]["string_value"] == "prod"
-
-
-def test_status_retry_finishes_partial_registry_promotion_without_duplicate_events(monkeypatch):
-    ctx, s3 = status_ctx(monkeypatch, [{"workflow": "old", "variant_id": "a-old", "status": "prod"},
-                                      {"workflow": "wf", "variant_id": "z-new", "status": "hprd"}])
-    versions, _ = registry(monkeypatch, {"a-old": "prod", "z-new": "hprd"})
-    real_call = pmp.registry_call
-
-    def fail_new(method, path, body):
-        if path.endswith("z-new"):
-            raise RuntimeError("registry temporarily unavailable")
-        return real_call(method, path, body)
-
-    monkeypatch.setattr(pmp, "registry_call", fail_new)
-    with pytest.raises(RuntimeError, match="temporarily unavailable"):
-        pmp.set_status(ctx, "prod", "smoke tested", only_if="hprd")
-    first = json.loads(s3.objects["p/index.json"])
-    assert [r["status"] for r in first["runs"]] == ["superseded", "prod"]
-    assert versions["a-old"]["customProperties"]["lifecycle_status"]["string_value"] == "superseded"
-    assert versions["z-new"]["customProperties"]["lifecycle_status"]["string_value"] == "hprd"
-
-    monkeypatch.setattr(pmp, "registry_call", real_call)
-    retried = pmp.set_status(ctx, "prod", "smoke tested", only_if="hprd")
-    assert retried == first
-    assert len(retried["events"]) == 2
-    assert versions["z-new"]["customProperties"]["lifecycle_status"]["string_value"] == "prod"
-
-
-def test_conditional_withdrawal_retry_repairs_registry_after_s3_commit(monkeypatch):
-    ctx, s3 = status_ctx(monkeypatch, [{"workflow": "wf", "variant_id": "v", "status": "hprd"}])
-    versions, _ = registry(monkeypatch, {"v": "hprd"})
-    real_call = pmp.registry_call
-
-    def unavailable(*args):
-        raise RuntimeError("unavailable")
-
-    monkeypatch.setattr(pmp, "registry_call", unavailable)
-    with pytest.raises(RuntimeError, match="unavailable"):
-        pmp.set_status(ctx, "withdrawn", "gate rejected", only_if="hprd")
-    first = json.loads(s3.objects["p/index.json"])
-    monkeypatch.setattr(pmp, "registry_call", real_call)
-    assert pmp.set_status(ctx, "withdrawn", "gate rejected", only_if="hprd") == first
-    assert len(first["events"]) == 1
-    assert versions["v"]["customProperties"]["lifecycle_status"]["string_value"] == "withdrawn"
 
 
 def publish_ctx():
@@ -221,49 +120,19 @@ def evidence(tmp_path, ctx):
                         artifacts=pmp.art("summary", str(path), ctx, "scan-model"))
 
 
-def test_publication_rerun_keeps_production_status_and_registry_properties(tmp_path, monkeypatch):
-    ctx = publish_ctx()
+def test_main_retry_after_docs_failure_keeps_one_run_and_original_evidence(tmp_path, monkeypatch):
     s3 = FakeS3({})
     monkeypatch.setattr(pmp.boto3, "client", lambda *a, **k: s3)
-    old = pmp.store({**ctx, "workflow": "old", "status": "prod"}, [evidence(tmp_path, {**ctx, "workflow": "old"})])
-    index = pmp.store(ctx, [evidence(tmp_path, ctx)])
-    assert old["runs"][0]["status"] == "prod"
-    versions, _ = registry(monkeypatch, {"v": "prod"})
-    versions["v"]["customProperties"].update(pmp.props({"lifecycle_updated": "original promotion"}))
-    pmp.update_registry(ctx, [], index)
-    props = versions["v"]["customProperties"]
-    assert props["lifecycle_status"]["string_value"] == "prod"
-    assert props["lifecycle_updated"]["string_value"] == "original promotion"
-    assert props["verdict.eval-security"]["string_value"] == "pass"
-
-
-@pytest.mark.parametrize("external_failure", ["registry", "docs"])
-def test_main_retry_after_external_failure_keeps_one_run_and_original_evidence(tmp_path, monkeypatch, external_failure):
-    s3 = FakeS3({})
-    monkeypatch.setattr(pmp.boto3, "client", lambda *a, **k: s3)
-    versions, _ = registry(monkeypatch, {})
-    # Model version creation succeeds on the successful attempt. Inject a failure
-    # after durable S3 publication to exercise the actual main entrypoint on retry.
+    # Inject a failure after durable S3 publication to exercise main on retry.
     fail = [True]
-
-    def registry_call(method, path, body):
-        if external_failure == "registry" and fail[0]:
-            fail[0] = False
-            raise RuntimeError("registry temporarily unavailable")
-        if method == "POST":
-            versions[body["name"]] = {"id": body["name"], "customProperties": body["customProperties"]}
-        else:
-            versions[path.rsplit("/", 1)[-1]]["customProperties"] = body["customProperties"]
-
     pages = []
 
     def docs(ctx, page):
-        if external_failure == "docs" and fail[0]:
+        if fail[0]:
             fail[0] = False
             raise RuntimeError("docs temporarily unavailable")
         pages.append(page)
 
-    monkeypatch.setattr(pmp, "registry_call", registry_call)
     monkeypatch.setattr(pmp, "publish_page", docs)
     monkeypatch.setattr(pmp, "load", lambda path: {"max-num-seqs": 128} if path == "/in/tune/best_config.json" else None)
     monkeypatch.setattr(pmp, "adapt_scan", lambda ctx: evidence(tmp_path, ctx))
@@ -476,45 +345,26 @@ def test_no_recipe_is_not_a_failure(monkeypatch):
     assert pmp.adapt_recipe(CTX)["verdict"] == "unavailable"
 
 
-def weights_registry(monkeypatch, artifacts):
-    calls = []
-
-    def call(method, path, body=None, not_found_ok=False):
-        calls.append((method, path, body))
-        if method == "GET":
-            return {"items": artifacts}
-        return {"id": "new"}
-
-    monkeypatch.setattr(pmp, "registry_call", call)
-    return calls
-
-
-WEIGHTS_CTX = {"variant_id": "v1", "weights_uri": "s3://models/org--m/abc",
-               "weights_manifest_sha256": "f" * 64}
+def test_run_records_its_weights(tmp_path, monkeypatch):
+    s3 = FakeS3({})
+    monkeypatch.setattr(pmp.boto3, "client", lambda *a, **k: s3)
+    ctx = {**publish_ctx(), "weights_uri": "s3://models/org--m/abc/", "weights_manifest_sha256": "f" * 64}
+    index = pmp.store(ctx, [evidence(tmp_path, ctx)])
+    assert index["runs"][0]["weights"] == {"uri": "s3://models/org--m/abc/",
+                                           "manifest": "s3://models/org--m/abc/SHA256SUMS",
+                                           "manifest_sha256": "f" * 64}
+    page = pmp.render_page(ctx, index)
+    assert "| Weights | `s3://models/org--m/abc/` |" in page and "f" * 64 in page
 
 
-def test_version_gets_its_weights_as_model_artifact(monkeypatch):
-    calls = weights_registry(monkeypatch, [])
-    pmp.register_weights("ver", WEIGHTS_CTX)
-    method, path, body = calls[-1]
-    assert (method, path) == ("POST", "/model_versions/ver/artifacts")
-    assert body["uri"] == "s3://models/org--m/abc" and body["name"] == "v1"
-    assert body["artifactType"] == "model-artifact"
-    assert body["customProperties"]["manifest"]["string_value"] == "s3://models/org--m/abc/SHA256SUMS"
-    assert body["customProperties"]["manifest_sha256"]["string_value"] == "f" * 64
-
-
-def test_rerun_updates_the_artifact_in_place(monkeypatch):
-    calls = weights_registry(monkeypatch, [{"id": "a1", "name": "v1", "uri": "s3://models/org--m/abc"}])
-    pmp.register_weights("ver", WEIGHTS_CTX)
-    assert [(m, p) for m, p, _ in calls] == [("GET", "/model_versions/ver/artifacts"),
-                                             ("PATCH", "/model_artifacts/a1")]
-
-
-def test_a_variants_weights_never_move(monkeypatch):
-    weights_registry(monkeypatch, [{"id": "a1", "name": "v1", "uri": "s3://models/other/xyz"}])
-    with pytest.raises(RuntimeError, match="never move"):
-        pmp.register_weights("ver", WEIGHTS_CTX)
+def test_retry_of_a_run_published_without_weights_is_not_a_difference(tmp_path, monkeypatch):
+    s3 = FakeS3({})
+    monkeypatch.setattr(pmp.boto3, "client", lambda *a, **k: s3)
+    ctx = publish_ctx()
+    env = evidence(tmp_path, ctx)
+    pmp.store(ctx, [env])
+    index = pmp.store({**ctx, "weights_uri": "s3://models/org--m/abc"}, [env])
+    assert len(index["runs"]) == 1
 
 
 def test_report_only_steps_do_not_block():

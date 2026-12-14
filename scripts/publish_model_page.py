@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 publish-model-page — collects every step's output, normalises it into the common
-envelope, stores it immutably, updates the model registry and renders the model page.
+envelope, stores it immutably and renders the model page.
 
 Inputs (mounted by the Argo step under /in):
   /in/scan/summary.json         scan-model (scan_model.py: integrity, format, remote code,
@@ -23,12 +23,6 @@ Outputs:
   s3://<bucket>/model-pages/<model_slug>/raw/<workflow>/<step>/<path>      (raw evidence, full tool output)
   s3://<bucket>/model-pages/<model_slug>/index.json                    (page data, all runs)
   <docs repo>/models/<model_slug>.md                                   (rendered page, via PR)
-  Model registry: RegisteredModel / ModelVersion(variant) + custom properties, and the
-                 version's ModelArtifact: the published weights (uri s3://models/<repo>/<rev>,
-                 the SHA256SUMS digest that pins every file)
-
-NOTE: the Kubeflow Model Registry REST paths and payloads below follow the v1alpha3 API;
-check them against the version shipped with your OpenShift AI release.
 """
 import argparse
 import base64
@@ -40,9 +34,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import urllib.error
-import urllib.parse
-import urllib.request
 from pathlib import Path
 
 import boto3
@@ -361,6 +352,12 @@ def store(ctx, envelopes):
                   for e in stored_envelopes},
         "config": next((e.get("config") for e in stored_envelopes if e["step"] == "tune"), None),
     }
+    if ctx.get("weights_uri"):
+        # The published weights (write-once prefix) and the sha256 of its SHA256SUMS,
+        # which pins every file.
+        entry["weights"] = {"uri": ctx["weights_uri"],
+                            "manifest": ctx["weights_uri"].rstrip("/") + "/SHA256SUMS",
+                            "manifest_sha256": ctx.get("weights_manifest_sha256", "")}
     matches = [i for i, r in enumerate(index["runs"]) if r["workflow"] == wf]
     if matches:
         last_match = matches[-1]
@@ -368,7 +365,8 @@ def store(ctx, envelopes):
         # A retry must neither duplicate history nor undo a subsequent lifecycle
         # transition. Also collapse duplicate entries left by older publishers.
         entry.update(published=previous["published"], status=previous["status"])
-        if any(previous.get(k) != v for k, v in entry.items()):
+        # (runs published before "weights" was recorded have none: not a difference)
+        if any(previous.get(k) != v for k, v in entry.items() if k in previous or k != "weights"):
             raise RuntimeError(f"published workflow {wf} differs from its stored index entry")
         index["runs"] = [entry if i == last_match else r for i, r in enumerate(index["runs"])
                          if r["workflow"] != wf or i == last_match]
@@ -378,109 +376,10 @@ def store(ctx, envelopes):
     return index
 
 
-# ------------------------------------------------------------------ registry
-def registry_call(method, path, body=None, not_found_ok=False):
-    url = os.environ["MODEL_REGISTRY_URL"].rstrip("/") + "/api/model_registry/v1alpha3" + path
-    req = urllib.request.Request(url, method=method,
-                                 data=json.dumps(body).encode() if body is not None else None,
-                                 headers={"Content-Type": "application/json",
-                                          "Authorization": f"Bearer {os.environ.get('MODEL_REGISTRY_TOKEN', '')}"})
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            raw = r.read()
-            return json.loads(raw) if raw else {}
-    except urllib.error.HTTPError as e:
-        if e.code == 404 and not_found_ok:
-            return None
-        raise RuntimeError(f"model registry {method} {path}: HTTP {e.code} {e.read()[:300]!r}") from e
-
-
-def find_registered_model(name):
-    rm = registry_call("GET", f"/registered_model?name={urllib.parse.quote(name)}", not_found_ok=True)
-    return rm if rm and rm.get("id") else None
-
-
-def find_version(rm_id, name):
-    v = registry_call("GET", f"/model_version?name={urllib.parse.quote(name)}&parentResourceId={rm_id}",
-                      not_found_ok=True)
-    return v if v and v.get("id") else None
-
-
-def props(d: dict) -> dict:
-    return {k: {"metadataType": "MetadataStringValue", "string_value": str(v)} for k, v in d.items()}
-
-
-def update_registry(ctx, envelopes, index=None):
-    name = ctx["model_slug"]
-    rm = find_registered_model(name) or registry_call("POST", "/registered_models", {
-        "name": name,
-        "description": ctx["model_id"],
-        "customProperties": props({"hf_repo": ctx["hf_repo"], "hf_revision": ctx["hf_revision"]}),
-    })
-
-    verdicts = {f"verdict.{e['step']}": e["verdict"] for e in envelopes}
-    lifecycle = (variant_status(index, ctx["variant_id"], ctx["status"])
-                 if index is not None else ctx["status"])
-    body = {
-        "name": ctx["variant_id"],
-        "registeredModelId": rm["id"],
-        "author": "model-onboarding-pipeline",
-        "customProperties": props({
-            "model_id": ctx["model_id"],
-            "runtime_digest": ctx["runtime_digest"],
-            "gpu_profile": ctx["gpu_profile"],
-            **({"weights_uri": ctx["weights_uri"]} if ctx.get("weights_uri") else {}),
-            "lifecycle_status": lifecycle,
-            "workflow": ctx["workflow"],
-            "page_index": f"s3://{ctx['bucket']}/{ctx['prefix']}/index.json",
-            **verdicts,
-        }),
-    }
-    # Same variant re-run (same weights, runtime, config, GPU) -> update, don't duplicate.
-    existing = find_version(rm["id"], ctx["variant_id"])
-    if existing:
-        registry_call("PATCH", f"/model_versions/{existing['id']}",
-                      {"customProperties": {**(existing.get("customProperties") or {}),
-                                             **body["customProperties"]}})
-        version = existing
-    else:
-        version = registry_call("POST", f"/registered_models/{rm['id']}/versions", body)
-    if ctx.get("weights_uri"):
-        register_weights(version["id"], ctx)
-
-
-def register_weights(version_id, ctx):
-    """The version's ModelArtifact: where its weights are and which bytes they are.
-    One per version, named after the variant; a re-run updates it in place. Its uri is
-    the published prefix (write-once); manifest_sha256 pins every file through
-    SHA256SUMS, so the registry entry can be checked against the store."""
-    body = {
-        "artifactType": "model-artifact",
-        "name": ctx["variant_id"],
-        "uri": ctx["weights_uri"],
-        "modelFormatName": "safetensors",
-        "customProperties": props({
-            "manifest": ctx["weights_uri"].rstrip("/") + "/SHA256SUMS",
-            "manifest_sha256": ctx.get("weights_manifest_sha256", ""),
-        }),
-    }
-    listed = registry_call("GET", f"/model_versions/{version_id}/artifacts", not_found_ok=True) or {}
-    current = next((a for a in listed.get("items") or [] if a.get("name") == body["name"]), None)
-    if current is None:
-        registry_call("POST", f"/model_versions/{version_id}/artifacts", body)
-    elif current.get("uri") != body["uri"]:
-        raise RuntimeError(f"registry: {body['name']} points at {current.get('uri')}, "
-                           f"not {body['uri']}: a variant's weights never move")
-    else:
-        registry_call("PATCH", f"/model_artifacts/{current['id']}",
-                      {"customProperties": body["customProperties"]})
-
-
 # ------------------------------------------------------------------ lifecycle status
 def set_status(ctx, status, note, only_if=None):
     """Lifecycle update after the page was published (e.g. hprd -> prod, prod -> rolled_back,
-    hprd -> withdrawn). Updates the registry version and appends an event to index.json;
-    the page re-renders from index.json.
+    hprd -> withdrawn). Appends an event to index.json; the page re-renders from it.
 
     The run (and its variant) is looked up in index.json by workflow name, so the exit
     handler can call this without the tune outputs. Returns None (no-op) when this
@@ -520,42 +419,7 @@ def set_status(ctx, status, note, only_if=None):
     run["status"] = status
     put_s3(s3, b, f"{pfx}/index.json", json.dumps(index, indent=2))
 
-    if os.environ.get("MODEL_REGISTRY_URL"):
-        rm = find_registered_model(ctx["model_slug"])
-        # Supersession events survive a partial registry failure. Reconcile them
-        # again on retry even though the S3 runs are already marked superseded.
-        affected = {ctx["variant_id"]}
-        if status == "prod":
-            affected.update(e["variant_id"] for e in events
-                            if e["at"] == event["at"] and e["status"] == "superseded"
-                            and e.get("note") == f"replaced by {ctx['workflow']}")
-        # Retire replaced variants before marking the new one prod.
-        for variant in sorted(affected, key=lambda v: (v == ctx["variant_id"], v)):
-            v = find_version(rm["id"], variant) if rm else None
-            if not v:
-                raise RuntimeError(f"variant {variant} not registered; publish first")
-            # PATCH replaces the whole map: keep verdicts, digest and page links.
-            merged = {**(v.get("customProperties") or {}),
-                      **props({"lifecycle_status": variant_status(index, variant, status),
-                               "lifecycle_updated": event["at"]})}
-            registry_call("PATCH", f"/model_versions/{v['id']}", {"customProperties": merged})
     return index
-
-
-def variant_status(index, variant, fallback):
-    """The registry tracks a VARIANT, which several runs can share (same weights, runtime,
-    config, GPU). Its status is derived from all of them, so withdrawing one run's HPRD
-    candidate cannot mark a variant that another run put in prod as withdrawn."""
-    statuses = {r["status"] for r in index["runs"] if r["variant_id"] == variant}
-    for live in ("prod", "hprd"):
-        if live in statuses:
-            return live
-    # Once no run is live, use the most recent lifecycle transition. It can
-    # belong to an older run (for example, superseding the previous prod release).
-    event = next((e for e in reversed(index.get("events", [])) if e.get("variant_id") == variant), None)
-    if event:
-        return event["status"]
-    return next((r["status"] for r in reversed(index["runs"]) if r["variant_id"] == variant), fallback)
 
 
 # ------------------------------------------------------------------ page
@@ -585,6 +449,11 @@ def render_page(ctx, index) -> str:
                  ("Variant", last["variant_id"]), ("Runtime digest", last["runtime_digest"]),
                  ("GPU profile", last["gpu_profile"]), ("Lifecycle status", last["status"])]:
         L.append(f"| {k} | `{v}` |")
+    if last.get("weights"):
+        w = last["weights"]
+        L.append(f"| Weights | `{w['uri']}` |")
+        if w.get("manifest_sha256"):
+            L.append(f"| SHA256SUMS sha256 | `{w['manifest_sha256']}` |")
     L.append("")
 
     L.append("## Verdicts\n")
@@ -659,7 +528,6 @@ def main():
     p.add_argument("--workflow", required=True)
     p.add_argument("--status", default="hprd", help="lifecycle status after this run")
     p.add_argument("--bucket", default=os.environ.get("MODEL_PAGES_BUCKET", "model-onboarding"))
-    p.add_argument("--skip-registry", action="store_true")
     p.add_argument("--skip-docs", action="store_true")
     p.add_argument("--set-status", default=None,
                    help="only update the lifecycle status of this run's variant (e.g. prod, rolled_back)")
@@ -730,8 +598,6 @@ def main():
                   for s in REQUIRED if s not in present]
 
     index = store(ctx, envelopes)
-    if not a.skip_registry:
-        update_registry(ctx, envelopes, index)
     page = render_page(ctx, index)
     Path("/out").mkdir(exist_ok=True)
     Path("/out/model_page.md").write_text(page)
