@@ -122,6 +122,10 @@ policies:
     statements:
       - resources: ["arn:aws:s3:::opa-bundles/*", "arn:aws:s3:::registry-usage/*"]
         actions: ["s3:GetObject"]
+      # the onboarding pipeline's model pages (publish-model-page), which the portal
+      # shows; read only, and nothing else of that bucket (weights' evidence included)
+      - resources: ["arn:aws:s3:::model-onboarding/model-pages/*"]
+        actions: ["s3:GetObject"]
       - resources: ["arn:aws:s3:::opa-bundles/*/bundle.tar.gz", "arn:aws:s3:::opa-bundles/*/active.json"]
         actions: ["s3:PutObject"]
       # "*" spans slashes: without this, .../revisions/<r>/bundle.tar.gz matches too

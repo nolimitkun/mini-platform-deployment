@@ -159,6 +159,9 @@ agentregistryUrl: http://agentregistry.mini-platform.svc.cluster.local:12121
 onboarding:
   namespace: model-onboarding
   template: model-onboarding
+  # where its publish-model-page step writes each model's page (model-pages/<slug>/
+  # index.json), which the portal shows; the API reads it (minio-values.yaml registry-api)
+  modelPagesBucket: model-onboarding
 
 # First load of an empty registry (an Argo CD PostSync hook; does nothing once
 # it has records): its latest snapshot, or else files/seed.yaml on a new
