@@ -294,19 +294,14 @@ reconcile_after_secret_rotation() {
     warn "$job not found; skipping realm re-import (Keycloak may not be deployed yet)"
   fi
 
-  # Dedicated Langfuse project credentials are stored in Vault, while the API
-  # keys accepted by Langfuse are written by Argo CD Sync-hook Jobs. Rotating
-  # only the Secrets leaves Langfuse knowing the old keys. Explicitly rerun the
-  # project provisioners after VSO has synchronized the new values and before
-  # any producer restarts with them.
-  local project_app
-  for project_app in \
-    mini-platform-langfuse-holmes-project \
-    mini-platform-langfuse-open-webui-project; do
-    log "Reprovisioning Langfuse credentials through $project_app"
-    sync_argocd_application "$project_app" ||
-      fail "could not reprovision Langfuse credentials through $project_app"
-  done
+  # The Langfuse projects' key pairs are stored in Vault (the project registry's
+  # entries), while the API keys Langfuse accepts are written by the registry's
+  # project-resources Sync-hook Job. Rotating only the Secrets leaves Langfuse
+  # knowing the old keys. Explicitly rerun the provisioner after VSO has
+  # synchronized the new values and before any producer restarts with them.
+  log "Reprovisioning Langfuse credentials through mini-platform-project-resources"
+  sync_argocd_application mini-platform-project-resources ||
+    fail "could not reprovision Langfuse credentials through mini-platform-project-resources"
 
   # Every workload that reads a rotated Secret from its pod spec -- a key of
   # keycloak-sso, or one of the mirrors. Argo CD will not restart these itself:

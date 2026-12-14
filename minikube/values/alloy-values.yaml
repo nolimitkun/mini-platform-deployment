@@ -237,9 +237,9 @@ alloy:
       // key pair as HTTP Basic credentials, and the pair is also what selects
       // the project. Langfuse's headless init provisions one project only and
       // its project API needs an enterprise licence, so the `kagent` project
-      // these keys belong to is created by the langfuse-kagent-project release
-      // of minikube/gitops/langfuse-project, one wave earlier. The keys arrive
-      // as environment variables; see the extraEnv block below.
+      // these keys belong to is the project registry's (resources.langfuse of
+      // project kagent, its project-resources chart). The keys arrive as
+      // environment variables; see the extraEnv block below.
       otelcol.auth.basic "langfuse" {
         username = sys.env("LANGFUSE_PUBLIC_KEY")
         password = sys.env("LANGFUSE_SECRET_KEY")

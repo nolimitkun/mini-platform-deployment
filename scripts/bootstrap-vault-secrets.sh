@@ -75,17 +75,44 @@ reuse_or_generate() {
 
 POSTGRES_ADMIN_PASSWORD="${POSTGRES_ADMIN_PASSWORD:-$(rand_b64)}"
 REDIS_PASSWORD="${REDIS_PASSWORD:-$(rand_b64)}"
-HOLMES_LANGFUSE_PUBLIC_KEY="${HOLMES_LANGFUSE_PUBLIC_KEY:-$(reuse_or_generate mini-platform/holmes-langfuse-project LANGFUSE_PUBLIC_KEY)}"
+# Holmes', Open WebUI's and kagent's Langfuse projects are project-registry records
+# (resources.langfuse): its project-resources chart creates each project and gives
+# Langfuse the key pair at mini-platform/project-resources/<project>, the registry's
+# entry. Seeded here, so the mirrors below and Alloy's copy hold that same pair from
+# the first boot, before the registry has published anything; the registry keeps a
+# pair it finds. On an upgrade the pair comes from that entry, or from the
+# pre-registry mini-platform/<project>-langfuse-project.
+langfuse_key() {
+  local v
+  v="$(reuse_or_generate "mini-platform/project-resources/$1" "$2")"
+  [[ -n "$v" ]] || v="$(reuse_or_generate "mini-platform/$1-langfuse-project" "$2")"
+  printf '%s' "$v"
+}
+# Writes a project's pair into its registry entry. kv patch, not put, on an entry that
+# exists: it may hold the project's bucket credentials as well.
+langfuse_project_keys() {
+  local path="mini-platform/project-resources/$1"
+  if vault_cli kv get "$path" >/dev/null 2>&1; then
+    if [[ "$SEED_MISSING_ONLY" == true ]]; then
+      printf 'keeping existing %s\n' "$path"
+      return 0
+    fi
+    vault_cli kv patch "$path" LANGFUSE_PUBLIC_KEY="$2" LANGFUSE_SECRET_KEY="$3"
+  else
+    vault_cli kv put "$path" LANGFUSE_PUBLIC_KEY="$2" LANGFUSE_SECRET_KEY="$3"
+  fi
+}
+HOLMES_LANGFUSE_PUBLIC_KEY="${HOLMES_LANGFUSE_PUBLIC_KEY:-$(langfuse_key holmes LANGFUSE_PUBLIC_KEY)}"
 HOLMES_LANGFUSE_PUBLIC_KEY="${HOLMES_LANGFUSE_PUBLIC_KEY:-lf_pk_$(rand_hex)}"
-HOLMES_LANGFUSE_SECRET_KEY="${HOLMES_LANGFUSE_SECRET_KEY:-$(reuse_or_generate mini-platform/holmes-langfuse-project LANGFUSE_SECRET_KEY)}"
+HOLMES_LANGFUSE_SECRET_KEY="${HOLMES_LANGFUSE_SECRET_KEY:-$(langfuse_key holmes LANGFUSE_SECRET_KEY)}"
 HOLMES_LANGFUSE_SECRET_KEY="${HOLMES_LANGFUSE_SECRET_KEY:-lf_sk_$(rand_hex)}"
-OPEN_WEBUI_LANGFUSE_PUBLIC_KEY="${OPEN_WEBUI_LANGFUSE_PUBLIC_KEY:-$(reuse_or_generate mini-platform/open-webui-langfuse-project LANGFUSE_PUBLIC_KEY)}"
+OPEN_WEBUI_LANGFUSE_PUBLIC_KEY="${OPEN_WEBUI_LANGFUSE_PUBLIC_KEY:-$(langfuse_key open-webui LANGFUSE_PUBLIC_KEY)}"
 OPEN_WEBUI_LANGFUSE_PUBLIC_KEY="${OPEN_WEBUI_LANGFUSE_PUBLIC_KEY:-lf_pk_$(rand_hex)}"
-OPEN_WEBUI_LANGFUSE_SECRET_KEY="${OPEN_WEBUI_LANGFUSE_SECRET_KEY:-$(reuse_or_generate mini-platform/open-webui-langfuse-project LANGFUSE_SECRET_KEY)}"
+OPEN_WEBUI_LANGFUSE_SECRET_KEY="${OPEN_WEBUI_LANGFUSE_SECRET_KEY:-$(langfuse_key open-webui LANGFUSE_SECRET_KEY)}"
 OPEN_WEBUI_LANGFUSE_SECRET_KEY="${OPEN_WEBUI_LANGFUSE_SECRET_KEY:-lf_sk_$(rand_hex)}"
-KAGENT_LANGFUSE_PUBLIC_KEY="${KAGENT_LANGFUSE_PUBLIC_KEY:-$(reuse_or_generate mini-platform/kagent-langfuse-project LANGFUSE_PUBLIC_KEY)}"
+KAGENT_LANGFUSE_PUBLIC_KEY="${KAGENT_LANGFUSE_PUBLIC_KEY:-$(langfuse_key kagent LANGFUSE_PUBLIC_KEY)}"
 KAGENT_LANGFUSE_PUBLIC_KEY="${KAGENT_LANGFUSE_PUBLIC_KEY:-lf_pk_$(rand_hex)}"
-KAGENT_LANGFUSE_SECRET_KEY="${KAGENT_LANGFUSE_SECRET_KEY:-$(reuse_or_generate mini-platform/kagent-langfuse-project LANGFUSE_SECRET_KEY)}"
+KAGENT_LANGFUSE_SECRET_KEY="${KAGENT_LANGFUSE_SECRET_KEY:-$(langfuse_key kagent LANGFUSE_SECRET_KEY)}"
 KAGENT_LANGFUSE_SECRET_KEY="${KAGENT_LANGFUSE_SECRET_KEY:-lf_sk_$(rand_hex)}"
 # Superset's database and Redis passwords are each written twice (the server's
 # secret and superset-env, which Superset reads): reused on a seed-missing pass,
@@ -117,11 +144,9 @@ kv_put mini-platform/langfuse-clickhouse password="$(rand_hex)"
 kv_put mini-platform/langfuse-s3 \
   root-user=langfuse \
   root-password="$(rand_b64)"
-# Kept separate from the derived exporter header below: only the provisioning
-# job and Langfuse receive these raw project keys; the Holmes pod does not.
-kv_put mini-platform/holmes-langfuse-project \
-  LANGFUSE_PUBLIC_KEY="$HOLMES_LANGFUSE_PUBLIC_KEY" \
-  LANGFUSE_SECRET_KEY="$HOLMES_LANGFUSE_SECRET_KEY"
+# Kept separate from the derived exporter header below: only the registry's
+# provisioning job and Langfuse receive these raw project keys; the Holmes pod does not.
+langfuse_project_keys holmes "$HOLMES_LANGFUSE_PUBLIC_KEY" "$HOLMES_LANGFUSE_SECRET_KEY"
 
 # Holmes exports its native investigation spans straight to Langfuse. The OTel
 # exporter expects an already-encoded Basic-auth header, so expose only that
@@ -134,21 +159,18 @@ vault_cli kv put mini-platform/holmes-langfuse \
   OTEL_EXPORTER_OTLP_TRACES_HEADERS="Authorization=Basic ${LANGFUSE_BASIC_AUTH}"
 
 # Open WebUI's built-in HTTP OTLP exporter accepts a username/password pair
-# rather than a pre-encoded header. Keep the provisioning and runtime mirrors
+# rather than a pre-encoded header. Keep the registry's entry and the runtime mirror
 # separate so each Argo CD application owns only the Secret it consumes.
-kv_put mini-platform/open-webui-langfuse-project \
-  LANGFUSE_PUBLIC_KEY="$OPEN_WEBUI_LANGFUSE_PUBLIC_KEY" \
-  LANGFUSE_SECRET_KEY="$OPEN_WEBUI_LANGFUSE_SECRET_KEY"
+langfuse_project_keys open-webui "$OPEN_WEBUI_LANGFUSE_PUBLIC_KEY" "$OPEN_WEBUI_LANGFUSE_SECRET_KEY"
 kv_put mini-platform/open-webui-langfuse \
   OTEL_BASIC_AUTH_USERNAME="$OPEN_WEBUI_LANGFUSE_PUBLIC_KEY" \
   OTEL_BASIC_AUTH_PASSWORD="$OPEN_WEBUI_LANGFUSE_SECRET_KEY"
 
 # The kagent project's pair. No runtime mirror here, unlike the two above:
 # kagent exports nothing itself, Alloy exports for it, and otelcol.auth.basic
-# takes whichever env vars alloy-values.yaml maps these keys onto.
-kv_put mini-platform/kagent-langfuse-project \
-  LANGFUSE_PUBLIC_KEY="$KAGENT_LANGFUSE_PUBLIC_KEY" \
-  LANGFUSE_SECRET_KEY="$KAGENT_LANGFUSE_SECRET_KEY"
+# takes whichever env vars alloy-values.yaml maps these keys onto (its copy of
+# this entry: kagent-langfuse-project in langfuse-resources.yaml).
+langfuse_project_keys kagent "$KAGENT_LANGFUSE_PUBLIC_KEY" "$KAGENT_LANGFUSE_SECRET_KEY"
 # Langfuse headless init user: makes the auto-provisioned org/project visible in
 # the UI (org/project alone are API-only; a fresh signup joins no org).
 #
