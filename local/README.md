@@ -3,9 +3,19 @@
 Everything needed to run the pipeline end to end on a single-node minikube,
 kept out of the base so the base stays the "real" pipeline.
 
+The platform's GitOps deploys the pipeline (mini-platform-deployment):
+- app `argo-workflows`: the workflow engine;
+- app `model-onboarding`: the template rendered by `render.py` and pinned at a commit of this
+  repo (`scripts/pin-onboarding-pipeline.sh <commit>` there), the pipeline's RBAC and volumes, and
+  the stand-ins below in namespace `onboarding-infra`.
+
+`scripts/setup.sh` does what Argo CD can't: the local CA (cert-manager issues
+`registry.internal` from it), the node's trust in the registry, the CoreDNS rewrites,
+the tool images and the test data. The project registry shows the pinned commit and
+records it on each run.
+
 ```
 local/
-├── infra/            stand-ins for internal services (namespace onboarding-infra)
 ├── images/           tool images, built in the minikube docker and pushed to registry.internal
 ├── gitops-promote/   local implementation of gitops-promote (kubectl instead of Git + ArgoCD)
 ├── data/             traffic profile + domain eval set generators

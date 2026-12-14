@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# Brings up everything the pipeline needs on the mini-platform minikube profile.
+# Prepares the mini-platform minikube profile for the pipeline: what Argo CD can't do.
+# The platform's GitOps (mini-platform-deployment) deploys the rest: Argo Workflows
+# (app argo-workflows) and the pipeline itself (app model-onboarding: the template
+# pinned at a commit of this repo, RBAC, volumes, the onboarding-infra stand-ins).
 # Idempotent: safe to re-run after any partial failure.
 #
 #   local/scripts/setup.sh [--skip-images]
@@ -29,21 +32,19 @@ log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 mkdir -p "$BUILD" "$CA"
 
 # ------------------------------------------------------------------ 1. local CA
-log "Local CA and server certificates"
+log "Local CA (cert-manager issues registry.internal from it)"
 if [[ ! -f "$CA/ca.crt" ]]; then
   openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=onboarding-local-ca" \
     -keyout "$CA/ca.key" -out "$CA/ca.crt" 2>/dev/null
 fi
-for host in registry.internal; do
-  if [[ ! -f "$CA/$host.crt" ]]; then
-    openssl req -newkey rsa:2048 -nodes -subj "/CN=$host" -keyout "$CA/$host.key" -out "$CA/$host.csr" 2>/dev/null
-    openssl x509 -req -in "$CA/$host.csr" -CA "$CA/ca.crt" -CAkey "$CA/ca.key" -CAcreateserial -days 365 \
-      -extfile <(printf "subjectAltName=DNS:%s" "$host") -out "$CA/$host.crt" 2>/dev/null
-  fi
-done
+# The CA, for the model-onboarding app's cert-manager Issuer: it issues registry-tls from
+# it, so the node and the tool images, which trust this CA, keep trusting the registry.
+kubectl create namespace "$INFRA_NS" --dry-run=client -o yaml | kubectl apply -f -
+kubectl -n "$INFRA_NS" create secret tls onboarding-ca --cert "$CA/ca.crt" --key "$CA/ca.key" \
+  --dry-run=client -o yaml | kubectl apply -f -
 
-# ------------------------------------------------------------------ 2. namespaces, RBAC, infra
-log "Platform credentials, RBAC and stand-in services"
+# ------------------------------------------------------------------ 2. the platform's part
+log "The platform's credentials, KServe and the model-onboarding app"
 # From the platform (Vault -> VSO): the pipeline's gateway key and MinIO account, and in
 # each serving namespace the weight store's read-only account and the vLLM key.
 for ns_secret in "$WF_NS/gateway-key" "$WF_NS/s3-creds" \
@@ -52,15 +53,6 @@ for ns_secret in "$WF_NS/gateway-key" "$WF_NS/s3-creds" \
   kubectl -n "${ns_secret%%/*}" get secret "${ns_secret#*/}" >/dev/null 2>&1 \
     || { echo "missing Secret $ns_secret: deploy the platform's model-serving app first" >&2; exit 1; }
 done
-kubectl create namespace "$INFRA_NS" --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f "$LOCAL/infra/onboarding-rbac.yaml"
-kubectl -n "$INFRA_NS" create secret tls registry-tls \
-  --cert "$CA/registry.internal.crt" --key "$CA/registry.internal.key" --dry-run=client -o yaml | kubectl apply -f -
-kubectl apply -f "$LOCAL/infra/registry.yaml" -f "$LOCAL/infra/stubs.yaml" -f "$LOCAL/infra/judge.yaml"
-# approval sensor identity + admission policy on approval-* records; read-only Argo UI
-kubectl apply -f "$LOCAL/infra/approval-rbac.yaml" -f "$LOCAL/infra/argo-server-readonly.yaml"
-
-# ------------------------------------------------------------------ 2b. serving stack + NAS
 log "KServe LLMInferenceService stack (the platform's, routes on its agentgateway)"
 if ! { kubectl wait --for=condition=Established --timeout=10s crd/llminferenceservices.serving.kserve.io \
           crd/inferencepools.inference.networking.k8s.io crd/leaderworkersets.leaderworkerset.x-k8s.io &&
@@ -69,10 +61,17 @@ if ! { kubectl wait --for=condition=Established --timeout=10s crd/llminferencese
   echo "KServe is not ready: deploy the platform's kserve-* apps first (mini-platform-deployment)" >&2
   exit 1
 fi
-log "Work volume (hostPath) + compile caches"
+kubectl -n argocd get application mini-platform-model-onboarding >/dev/null 2>&1 \
+  || { echo "no Argo CD app model-onboarding: deploy the platform (mini-platform-deployment) first" >&2; exit 1; }
+log "Node work directories (the app's hostPath volumes)"
 minikube -p "$PROFILE" ssh -- "sudo mkdir -p /data/onboarding/weights /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod && sudo chmod 0777 /data/onboarding/vllm-cache-hprd /data/onboarding/vllm-cache-prod"
-kubectl apply -f "$LOCAL/infra/weights-storage.yaml"
+log "Waiting for the stand-in services (app model-onboarding)"
+for d in registry notify-webhook judge-model docs-git; do
+  kubectl -n "$INFRA_NS" rollout status "deploy/$d" --timeout=300s
+done
+
 log "Tuning credentials: kubeconfig of onboarding-tuner (HPRD namespace only)"
+# The app makes the account and its token; Argo CD can't compose a kubeconfig from it.
 for i in $(seq 1 30); do
   TOKEN="$(kubectl -n model-hprd get secret onboarding-tuner-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d)"
   [[ -n "$TOKEN" ]] && break; sleep 2
@@ -113,7 +112,6 @@ fi
 
 # ------------------------------------------------------------------ 4. node trusts registry.internal
 log "Node: registry.internal -> ClusterIP, CA in docker certs.d"
-kubectl -n "$INFRA_NS" rollout status deploy/registry --timeout=300s
 REG_IP="$(kubectl -n "$INFRA_NS" get svc registry -o jsonpath='{.spec.clusterIP}')"
 # /etc/hosts is a bind mount in the node container: rewrite in place (no sed -i rename)
 minikube -p "$PROFILE" ssh -- "grep -v ' registry.internal\$' /etc/hosts > /tmp/hosts.new; echo '$REG_IP registry.internal' >> /tmp/hosts.new; sudo sh -c 'cat /tmp/hosts.new > /etc/hosts'"
@@ -176,33 +174,5 @@ for f in root.rglob("*"):
 PYEOF
 kill $PF 2>/dev/null || true
 
-# ------------------------------------------------------------------ 7. secrets
-# gateway-key, s3-creds, model-weights-s3 and model-serving-key come from the platform
-# (checked in 2.); these are the local stand-ins' own.
-log "Secrets of the local stand-ins"
-rand() { python3 -c 'import secrets; print(secrets.token_urlsafe(24))'; }
-secret() {  # ns name key=value...
-  local ns=$1 name=$2; shift 2
-  local args=(); for kv in "$@"; do args+=(--from-literal="$kv"); done
-  kubectl -n "$ns" create secret generic "$name" "${args[@]}" --dry-run=client -o yaml | kubectl apply -f -
-}
-secret "$WF_NS" hf-token token=""          # public model; a fake token would make HF answer 401
-secret "$WF_NS" docs-repo url="git://docs-git.$INFRA_NS.svc.cluster.local/docs.git"
-secret "$WF_NS" notify-webhook url="http://notify-webhook.$INFRA_NS.svc.cluster.local/"
-
-# ------------------------------------------------------------------ 8. Argo Workflows
-log "Argo Workflows"
-helm repo add argo https://argoproj.github.io/argo-helm >/dev/null 2>&1 || true
-helm upgrade --install argo-workflows argo/argo-workflows --version 2.0.11 \
-  -n argo --create-namespace -f "$LOCAL/infra/argo-workflows-values.yaml" --wait
-
-# ------------------------------------------------------------------ 9. pipeline
-log "Pipeline (rendered base + local deviations)"
-"$PY" "$LOCAL/render.py"
-kubectl -n "$WF_NS" apply -f "$BUILD/onboarding.yaml"
-
-log "Waiting for stand-in services"
-for d in notify-webhook judge-model docs-git; do
-  kubectl -n "$INFRA_NS" rollout status "deploy/$d" --timeout=300s
-done
-echo "setup complete"
+echo "setup complete. Pin this commit's template in mini-platform-deployment:"
+echo "  scripts/pin-onboarding-pipeline.sh $(git -C "$ROOT" rev-parse HEAD)"

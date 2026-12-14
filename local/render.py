@@ -37,6 +37,9 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(__file__).resolve().parent / "build" / "onboarding.yaml"
 IMAGE_LOCK = OUT.parent / "tool-images.json"
 CONFIG_NAME_LABEL = "onboarding/config-name"
+# The pipeline commit the template was rendered from. The project registry shows it and
+# records it on each run (mini-platform-deployment pins the rendered template by it).
+COMMIT_ANNOTATION = "onboarding.mini-platform/pipeline-commit"
 
 # One light probe per family, so every garak category still gets an ASR.
 # Names checked with `garak --list_probes` in the pinned 0.17.0 image.
@@ -124,7 +127,7 @@ def patch_workflow(wf: dict, images=None) -> dict:
     for prm in spec["arguments"]["parameters"]:
         if prm["name"] == "tune-n-trials":
             prm["value"] = "2"
-        if prm["name"] == "judge-version":                 # local judge: infra/judge.yaml
+        if prm["name"] == "judge-version":                 # local judge: the model-onboarding app's judge-model
             prm["value"] = "qwen2.5-7b-instruct-q4km-llamacpp"
 
     # Security cap relaxed for the local run only (user decision): Qwen2.5-0.5B / 1.5B
@@ -169,7 +172,17 @@ def patch_workflow(wf: dict, images=None) -> dict:
     return pin_workflow_images(wf, images or {})
 
 
-def patch_documents(docs: list, images: dict) -> list:
+def pipeline_commit() -> str:
+    """PIPELINE_COMMIT, or this checkout's HEAD (-dirty if it has uncommitted changes)."""
+    if os.environ.get("PIPELINE_COMMIT"):
+        return os.environ["PIPELINE_COMMIT"]
+    git = ["git", "-C", str(ROOT)]
+    head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    dirty = subprocess.run([*git, "diff", "--quiet", "HEAD"]).returncode != 0
+    return head + ("-dirty" if dirty else "")
+
+
+def patch_documents(docs: list, images: dict, commit: str | None = None) -> list:
     out = []
     for d in docs:
         if d is None:
@@ -178,6 +191,8 @@ def patch_documents(docs: list, images: dict) -> list:
         base_name = d["metadata"].get("labels", {}).get(CONFIG_NAME_LABEL)
         if kind == "WorkflowTemplate":
             d = patch_workflow(d, images)
+            if commit:
+                d["metadata"].setdefault("annotations", {})[COMMIT_ANNOTATION] = commit
         elif kind == "ConfigMap" and base_name == "gpu-pool-limits":
             d["data"]["rtx5090x1"] = "1"
         elif kind == "ConfigMap" and base_name == "internal-mirrors":
@@ -193,7 +208,7 @@ def patch_documents(docs: list, images: dict) -> list:
 def main():
     images = load_image_lock()
     docs = list(yaml.safe_load_all(subprocess.check_output(["kubectl", "kustomize", str(ROOT)], text=True)))
-    out = patch_documents(docs, images)
+    out = patch_documents(docs, images, pipeline_commit())
     OUT.parent.mkdir(exist_ok=True)
     OUT.write_text(yaml.safe_dump_all(out, sort_keys=False, width=10_000))
     print(f"wrote {OUT} ({len(out)} objects)")

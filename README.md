@@ -135,7 +135,7 @@ flowchart TD
 
 - **两步实现**：先 `suspend`（不设超时）等待，再执行 `gate-check`。审批 sensor 写入 ConfigMap `approval-<workflow>-<gate>`（包含决定、审批人、意见、时间），只有决定为 `approved` 时才放行。
 - 直接 `argo resume` 不会通过 Gate；总等待时长由 workflow 级的 7 天 deadline 兜底，超时就是失败，**超时永远不会变成批准**。
-- **谁能审批**（本地已实现，见 `local/infra/approval-rbac.yaml`、`argo-server-readonly.yaml`）：
+- **谁能审批**（本地已实现，见 mini-platform-deployment 的 `minikube/gitops/model-onboarding` chart：`approval-rbac.yaml`、`argo-server-readonly.yaml`）：
   - 只有 sensor 的 SA 有 workflow 的 update 权限（resume）；Argo Server 的角色只读，UI 上无法 resume。
   - `approval-*` ConfigMap 由 ValidatingAdmissionPolicy 保护，只有 sensor 的 SA 能创建、修改，集群管理员直接 `kubectl create` 也会被拒，伪造的审批记录过不了 gate-check。
 - **在 project registry 里审批**（平台上已实现）：通过 registry 提交的运行，gate 在 registry 里决定（门户 Onboarding 页，或 `POST /onboarding/<id>/gates/<gate>`）：安全 gate 由安全团队、上线 gate 由平台团队审批，提交人不能审批自己的运行。registry 以 sensor 的 SA（`onboarding-approver`，模拟身份）写入同一个 `approval-*` ConfigMap 并 resume，gate-check 和准入策略都不变。`local/scripts/approve.sh` 只作为不经过 registry 时的备用办法。
@@ -299,20 +299,37 @@ s3://<bucket>/model-pages/<slug>/
 ```
 .
 ├── README.md
-├── kustomization.yaml               # kubectl apply -k . : 模板 + NetworkPolicy + 全部 ConfigMap
+├── kustomization.yaml               # kubectl apply -k . : 模板 + NetworkPolicy + 全部 ConfigMap（脚本按内容哈希命名、不可变）
 ├── argo/
-│   └── model-onboarding-workflow.yaml
+│   └── model-onboarding-workflow.yaml   # WorkflowTemplate model-onboarding：DAG、两道人工 Gate、exit handler
 ├── k8s/
-│   └── networkpolicy.yaml
-├── scripts/
-│   ├── scan_model.py                # 静态扫描 + HF checksum 校验
-│   ├── tune_vllm.py                 # 参考评测交接 + Optuna 调优循环
+│   ├── networkpolicy.yaml           # 出网限制：只有 egress=internet 的 pod 能访问外网
+│   └── kustomizeconfig.yaml         # 让 kustomize 改写模板里的 ConfigMap 引用
+├── scripts/                         # 每个 step 的脚本，以 ConfigMap 挂进容器
+│   ├── prepare_inputs.py            # prepare：校验输入，计算部署标识
+│   ├── scan_model.py                # scan-model：静态扫描 + HF checksum 校验
+│   ├── publish_weights.py           # publish-weights：权重写入 s3://models/<repo>/<rev>（只写一次）+ SHA256SUMS
+│   ├── recipe_reference.py          # recipe-reference：vLLM recipe 与实际部署配置对比
+│   ├── tune_vllm.py                 # tune：参考评测交接 + Optuna 调优循环
+│   ├── tune_cache.py                # tune-cache / commit-tune-cache：调优结果缓存
+│   ├── render_llmisvc.py            # gitops-deploy：渲染 LLMInferenceService（调优与部署共用）
+│   ├── serving_probe.py             # probe-serving：serving 路径正确性探测
 │   ├── lm_eval_scores.py            # lm-eval 计分（参考评测与正式评测共用）
-│   └── publish_model_page.py        # 结果归一化、S3、registry、模型页、生命周期状态
-├── tests/
-│   ├── test_workflow.py             # 模板结构校验（引用、Gate、digest、slug、缓存 key 覆盖）
-│   ├── test_tune_vllm.py            # seed 过滤、最优选择、参考评测交接
-│   └── test_scan_model.py           # 扫描器：正常 / 恶意 / 篡改 / 放行 / license
+│   ├── evaluation_gates.py          # 汇总评测结果，缺证据即失败
+│   ├── upstream_reference.py        # upstream-reference / eval-upstream / bench-upstream：对照 vLLM CI
+│   ├── publish_model_page.py        # publish-model-page / set-model-status：结果归一化、S3、模型页、生命周期状态
+│   └── tuning-requirements.txt
+├── tests/                           # pytest：每个脚本一份，另有模板结构（test_workflow.py）、
+│                                    # manifests（test_manifests.py）和本地渲染（test_local_render.py）校验
+├── local/                           # 单卡 minikube 上的本地运行，见 local/README.md
+│   ├── render.py                    # 基础模板 -> local/build/，加本地差异（预算、SLO 等）和 pipeline commit 注解；
+│   │                                # 平台（mini-platform-deployment 的 model-onboarding app）按 commit 固定这份渲染结果
+│   ├── images/  runtimes/           # 工具镜像与 vLLM 运行时的构建
+│   ├── gitops-promote/              # 用 kubectl 代替 Git + ArgoCD 部署
+│   ├── catalog_promote.py           # 向项目 registry 提交 catalog 变更
+│   ├── data/                        # 流量画像与领域评测集生成
+│   └── scripts/                     # setup.sh（只做 Argo CD 做不了的：CA、节点信任、CoreDNS、工具镜像、测试数据）、
+│                                    # submit.sh、approve.sh、promote-catalog.sh、teardown.sh、watch.py
 └── requirements.txt
 ```
 

@@ -30,6 +30,18 @@ def test_hashed_configmaps_are_selected_by_their_base_name_labels():
     assert len(result) == 3
 
 
+def test_the_template_says_which_pipeline_commit_it_was_rendered_from(monkeypatch):
+    docs = [d for d in yaml.safe_load_all(subprocess.check_output(["kubectl", "kustomize", str(ROOT)], text=True))
+            if d and d["kind"] == "WorkflowTemplate"]
+    out = lr.patch_documents(docs, {}, "abc123")
+    assert out[0]["metadata"]["annotations"][lr.COMMIT_ANNOTATION] == "abc123"
+    monkeypatch.setenv("PIPELINE_COMMIT", "pinned")
+    assert lr.pipeline_commit() == "pinned"
+    monkeypatch.delenv("PIPELINE_COMMIT")
+    head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
+    assert lr.pipeline_commit().startswith(head)
+
+
 def test_overlay_pins_tool_images_and_keeps_runtime_parameter_images(monkeypatch):
     wf = yaml.safe_load((ROOT / "argo/model-onboarding-workflow.yaml").read_text())
     templates = {t["name"]: t for t in wf["spec"]["templates"]}
