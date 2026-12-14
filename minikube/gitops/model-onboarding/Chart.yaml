@@ -1,0 +1,5 @@
+apiVersion: v2
+name: model-onboarding
+description: Mini Platform's model onboarding pipeline - its Argo WorkflowTemplate pinned at a commit of model-onboarding-pipeline, its RBAC and volumes, and the onboarding-infra stand-ins of the internal services it calls.
+type: application
+version: 0.1.0

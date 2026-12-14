@@ -152,6 +152,11 @@ Self-hosted models are KServe `LLMInferenceService`s in `model-hprd` /
 `model-prod`, created by the model onboarding pipeline (separate repo,
 `model-onboarding-pipeline`); this repo's `model-serving` app owns their
 namespaces, Vault-fed credentials and the gateway policy that sends the vLLM key.
+The pipeline is deployed from here: `argo-workflows` (its engine) and
+`model-onboarding` (its template pinned at a pipeline commit in
+`minikube/gitops/model-onboarding/files/pipeline.yaml`, written only by
+`scripts/pin-onboarding-pipeline.sh`; RBAC; hostPath volumes; the `onboarding-infra`
+stand-ins). The volumes and the infra namespace are never pruned or deleted.
 A catalog entry with `provider: KServe` (`deployment: <ns>/<name>`,
 `servedModel`) routes a model name to a release's InferencePool; projects with
 `deployments: true` (the pipeline) may call `/<serving ns>/<name>/v1/...`

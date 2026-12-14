@@ -1,0 +1,28 @@
+{{- with .Values.registryTls }}
+# registry.internal's certificate, from the local CA (Secret {{ .caSecret }}, loaded by
+# the pipeline's setup.sh). cert-manager renews it; the node and the tool images
+# trust the CA, not the certificate.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: onboarding-ca
+  namespace: {{ $.Values.infraNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  ca:
+    secretName: {{ .caSecret }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: registry-tls
+  namespace: {{ $.Values.infraNamespace }}
+  annotations:
+    argocd.argoproj.io/sync-options: SkipDryRunOnMissingResource=true
+spec:
+  secretName: registry-tls
+  duration: {{ .duration }}
+  dnsNames: [{{ .dnsName }}]
+  issuerRef: {name: onboarding-ca, kind: Issuer}
+{{- end }}
