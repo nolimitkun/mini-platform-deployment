@@ -1,0 +1,6 @@
+{{- /*
+  The pipeline as local/render.py renders it at one commit (scripts/pin-onboarding-pipeline.sh):
+  the WorkflowTemplate, its content-hashed script ConfigMaps and the NetworkPolicies.
+  Included verbatim: the template's own {{ }} are Argo's, not Helm's.
+*/}}
+{{ .Files.Get "files/pipeline.yaml" }}

@@ -24,6 +24,8 @@ extraNamespaces:
   - model-onboarding
   - model-hprd
   - model-prod
+  - argo                # Argo Workflows, the onboarding pipeline's engine
+  - onboarding-infra    # the pipeline's stand-ins for internal services
 
 # Shared first-party chart rendered as a second source on every application that
 # declares a `resourcesFile`. It turns that file's `routes` into Ingresses and
@@ -345,6 +347,27 @@ applications:
     resourcesFile: minikube/values/model-serving-resources.yaml
     releaseName: model-serving
     wave: "0"
+  # Argo Workflows, the model onboarding pipeline's engine: its controller
+  # watches model-onboarding only, and its server is read-only (gates are the
+  # project registry's to decide).
+  argo-workflows:
+    chartPath: charts/argo-workflows
+    valuesFile: minikube/values/argo-workflows-values.yaml
+    releaseName: argo-workflows
+    namespace: argo
+    wave: "0"
+  # The model onboarding pipeline (github.com/nolimitkun/model-onboarding-pipeline):
+  # its WorkflowTemplate pinned at a commit (scripts/pin-onboarding-pipeline.sh),
+  # RBAC, volumes, and the onboarding-infra stand-ins. After model-serving (its
+  # namespaces and credentials) and Argo Workflows (its CRDs). The project
+  # registry submits the runs and decides the gates.
+  model-onboarding:
+    chartPath: minikube/gitops/model-onboarding
+    valuesFile: minikube/gitops/model-onboarding/values.yaml
+    releaseName: model-onboarding
+    namespace: model-onboarding
+    wave: "1"
+    retry: true
   # The gateway's model routes: one AgentgatewayModel per model, the auto models
   # and the Google API routes, from the approved policy's catalog. The project
   # registry publishes the chart (the policy's charts/gateway-models) to its

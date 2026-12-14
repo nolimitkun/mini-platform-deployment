@@ -1,0 +1,25 @@
+# The model onboarding pipeline (github.com/nolimitkun/model-onboarding-pipeline).
+# files/pipeline.yaml is its template as local/render.py renders it at one commit
+# (annotation onboarding.mini-platform/pipeline-commit), written by
+# scripts/pin-onboarding-pipeline.sh: change it with that script, not by hand.
+# The project registry submits runs from it (project-registry values: onboarding).
+
+# The namespace of the stand-ins for internal services (image registry, judge model,
+# docs repo, notification webhook).
+infraNamespace: onboarding-infra
+workflowNamespace: model-onboarding
+
+# registry.internal's certificate, issued by cert-manager from the local CA. The CA
+# itself is Secret onboarding-ca in infraNamespace, which the pipeline's
+# local/scripts/setup.sh loads from its local/build/ca (the node and the tool
+# images trust that CA): not in Git.
+registryTls:
+  caSecret: onboarding-ca
+  dnsName: registry.internal
+  duration: 8760h
+
+# Plain settings the workflow reads as Secrets (no secret in them).
+stubSecrets:
+  hf-token: {token: ""}          # public models; a fake token makes Hugging Face answer 401
+  docs-repo: {url: "git://docs-git.onboarding-infra.svc.cluster.local/docs.git"}
+  notify-webhook: {url: "http://notify-webhook.onboarding-infra.svc.cluster.local/"}

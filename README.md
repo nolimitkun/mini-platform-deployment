@@ -556,6 +556,8 @@ shared `minikube/gitops/app-resources` chart rendered against a sibling
 | `mini-platform-open-webui-holmes-pipe` | `minikube/gitops/open-webui-holmes-pipe` | `minikube/gitops/open-webui-holmes-pipe/values.yaml` |
 | `mini-platform-dcgm-exporter` | `charts/dcgm-exporter` | `minikube/values/dcgm-exporter-values.yaml` |
 | `mini-platform-oauth2-proxy` | `charts/oauth2-proxy` | `minikube/values/oauth2-proxy-values.yaml` |
+| `mini-platform-argo-workflows` | `charts/argo-workflows` | `minikube/values/argo-workflows-values.yaml` |
+| `mini-platform-model-onboarding` | `minikube/gitops/model-onboarding` | `minikube/gitops/model-onboarding/values.yaml` |
 
 The model serving stack (Gateway API CRDs, cert-manager, LWS and KServe's
 LLMInferenceService controller) is cluster-wide and deploys no model itself:
@@ -579,6 +581,18 @@ security and prod gates are decided in the registry, never by the requester. The
 registry may only run that template (an admission policy) and records a gate
 decision as the pipeline's approval sensor, `onboarding-approver`
 (`minikube/gitops/project-registry/templates/registry.yaml`).
+
+The pipeline itself is deployed from here too. `mini-platform-argo-workflows` runs
+its engine, and `mini-platform-model-onboarding` its WorkflowTemplate, RBAC, volumes
+and the `onboarding-infra` stand-ins (image registry `registry.internal`, judge
+model, docs repo, notification webhook). The template is the pipeline's
+`local/render.py` output at one commit, pinned in
+`minikube/gitops/model-onboarding/files/pipeline.yaml`: change it with
+`scripts/pin-onboarding-pipeline.sh <commit>` and a PR, never by hand. The registry
+shows the pinned commit in its Onboarding tab and records it on each run. The
+pipeline's `local/scripts/setup.sh` still does what Argo CD can't: the local CA
+(cert-manager issues `registry.internal` from it), the node's trust in the registry,
+the CoreDNS rewrites, the tuner's kubeconfig, the tool images and the test data.
 
 ## Accessing Services
 
