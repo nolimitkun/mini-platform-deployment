@@ -481,15 +481,16 @@ imported its seed. `mini-platform/kagent-grafana` and `mini-platform/holmes-graf
 `SEED_MISSING_ONLY=true` upgrade the script reads the existing values back out of
 Vault instead of generating new ones that the owning service would reject.
 Langfuse's headless init creates the `mini-platform` organization and its owner
-account; each consumer has a project of its own. Holmes uses a `HolmesGPT`
-project: `mini-platform/holmes-langfuse-project` holds its project keys for the
-idempotent `mini-platform-langfuse-holmes-project` provisioning job, while
-`mini-platform/holmes-langfuse` contains only the derived Basic-auth header
-mounted by Holmes, so Holmes never mounts its raw Langfuse keys. kagent
-gets a `kagent` project the same way, from
-`mini-platform/kagent-langfuse-project` — but with no runtime mirror beside it,
-because kagent exports nothing itself and the Alloy DaemonSet that exports for
-it mounts the provisioning pair directly.
+account; each consumer has a project of its own, a project-registry resource
+(`resources.langfuse` of projects `holmes`, `open-webui` and `kagent`) that the
+registry's `mini-platform-project-resources` application provisions. Its key pair
+is the registry's entry `mini-platform/project-resources/<project>`, seeded by this
+script and kept by the registry. `mini-platform/holmes-langfuse` contains only the
+derived Basic-auth header mounted by Holmes, so Holmes never mounts its raw
+Langfuse keys; Open WebUI's `mini-platform/open-webui-langfuse` is its runtime copy.
+kagent's pair has no runtime mirror, because kagent exports nothing itself: the
+Alloy DaemonSet that exports for it mounts `kagent-langfuse-project`, a copy of
+`mini-platform/project-resources/kagent`.
 
 VSO then creates the destination Kubernetes Secrets. Check synchronization:
 
@@ -521,9 +522,6 @@ shared `minikube/gitops/app-resources` chart rendered against a sibling
 | `mini-platform-spark-operator` | `charts/spark-operator` | `minikube/values/spark-operator-values.yaml` |
 | `mini-platform-keycloak` | `charts/keycloak` | `minikube/values/keycloak-values.yaml` |
 | `mini-platform-langfuse` | `charts/langfuse` | `minikube/values/langfuse-values.yaml` |
-| `mini-platform-langfuse-holmes-project` | `minikube/gitops/langfuse-project` | `minikube/gitops/langfuse-project/values.yaml` |
-| `mini-platform-langfuse-open-webui-project` | `minikube/gitops/langfuse-project` | `minikube/gitops/langfuse-project/open-webui-values.yaml` |
-| `mini-platform-langfuse-kagent-project` | `minikube/gitops/langfuse-project` | `minikube/gitops/langfuse-project/kagent-values.yaml` |
 | `mini-platform-mlflow` | `charts/mlflow` | `minikube/values/mlflow-values.yaml` |
 | `mini-platform-trino` | `charts/trino` | `minikube/values/trino-values.yaml` |
 | `mini-platform-gateway-api-crds` | `minikube/gitops/gateway-api-crds` | `minikube/gitops/gateway-api-crds/values.yaml` |
@@ -955,11 +953,12 @@ kubectl -n "$NS" get vaultstaticsecret kagent-langfuse-project
 kubectl -n "$NS" get pods -l app.kubernetes.io/name=alloy
 ```
 
-That project, like Holmes' and Open WebUI's, comes from a Sync-hook Job rather
-than from Langfuse itself. All three are idempotent and re-run on every sync:
+That project, like Holmes' and Open WebUI's, comes from the project registry's
+`project-resources` Sync-hook Job rather than from Langfuse itself. It is
+idempotent and re-runs on every sync:
 
 ```bash
-kubectl -n "$NS" get jobs -l app.kubernetes.io/name=langfuse-kagent-project
+kubectl -n "$NS" get configmap project-resources-langfuse -o jsonpath='{.data.projects\.json}'
 ```
 
 **Model gateway smoke test.** agentgateway serves every model on one

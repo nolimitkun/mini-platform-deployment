@@ -112,26 +112,6 @@ applications:
     valuesFile: minikube/values/langfuse-values.yaml
     resourcesFile: minikube/values/langfuse-resources.yaml
     wave: "-2"
-  # Langfuse headless initialization supports one project only. These
-  # idempotent jobs provision service-specific projects after Langfuse and its
-  # VaultStaticSecrets are healthy.
-  langfuse-holmes-project:
-    chartPath: minikube/gitops/langfuse-project
-    valuesFile: minikube/gitops/langfuse-project/values.yaml
-    releaseName: langfuse-holmes-project
-    wave: "-1"
-  langfuse-open-webui-project:
-    chartPath: minikube/gitops/langfuse-project
-    valuesFile: minikube/gitops/langfuse-project/open-webui-values.yaml
-    releaseName: langfuse-open-webui-project
-    wave: "-1"
-  # Ahead of Alloy in wave 0, which is what exports kagent's spans and starts
-  # presenting this project's key pair to Langfuse the moment it comes up.
-  langfuse-kagent-project:
-    chartPath: minikube/gitops/langfuse-project
-    valuesFile: minikube/gitops/langfuse-project/kagent-values.yaml
-    releaseName: langfuse-kagent-project
-    wave: "-1"
   mlflow:
     chartPath: charts/mlflow
     valuesFile: minikube/values/mlflow-values.yaml

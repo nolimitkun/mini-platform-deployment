@@ -20,7 +20,7 @@ langfuse:
   features:
     telemetryEnabled: false
   # Headless init: the Mini Platform org and its owner account. The projects
-  # (holmes, open-webui, kagent) are provisioned by minikube/gitops/langfuse-project.
+  # (holmes, open-webui, kagent) are the project registry's (resources.langfuse).
   additionalEnv:
     # ---- Keycloak SSO ------------------------------------------------------
     # AUTH_DISABLE_USERNAME_PASSWORD is left unset, so the headless init user

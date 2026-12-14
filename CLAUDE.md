@@ -257,8 +257,8 @@ a **ClusterRole** by default; `rbac.namespaced: true` in the overlay keeps that
 a namespace-scoped Role, and should stay.
 
 Tempo is the default destination for traces but not the only one: Alloy also
-copies kagent's spans to Langfuse, into the `kagent` project the
-`langfuse-kagent-project` release provisions. The selector is kagent's own
+copies kagent's spans to Langfuse, into the `kagent` project the project
+registry provisions (`resources.langfuse` of project `kagent`). The selector is kagent's own
 `service.namespace` resource attribute (`mini_platform`), which nothing else on
 this platform sets, and the A2A transport's spans are dropped on the way — two
 thirds of a conversation, one per queued event, carrying no attributes. Tempo
@@ -385,12 +385,15 @@ KV mount `mini-platform/`. Each release's
 name that VSO syncs into a like-named Kubernetes Secret. The two must agree: a
 secret a workload needs must be **both** written by the bootstrap script **and**
 listed in some release's resources file. Langfuse's headless init creates only
-the org and its owner account; each consumer has a project of its own. Holmes: `holmes-langfuse-project` is mounted only by the
-`minikube/gitops/langfuse-project` provisioning job, while Holmes itself mounts
-the derived exporter header from `holmes-langfuse`. Open WebUI follows the same
-split. kagent's `kagent-langfuse-project` has no runtime mirror, because kagent
-exports nothing itself — Alloy does, and mounts the provisioning pair as it
-stands.
+the org and its owner account; each consumer's project is a project-registry
+resource (`resources.langfuse`), provisioned by the registry's
+`project-resources` chart from the pair at `mini-platform/project-resources/<project>`,
+which the bootstrap script seeds and the registry keeps. Holmes mounts only the
+derived exporter header from `holmes-langfuse`; Open WebUI follows the same
+split. kagent's pair has no runtime mirror, because kagent exports nothing
+itself — Alloy does, and mounts `kagent-langfuse-project`, a copy of the
+registry's entry declared in `langfuse-resources.yaml` so Alloy never waits for
+the registry to publish.
 
 ## Common conventions / recipes
 

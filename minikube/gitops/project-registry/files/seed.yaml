@@ -206,6 +206,8 @@ project:
     - grafana_*
     owner: platform team
     project: holmes
+    resources:
+      langfuse: {}
   kagent:
     budget:
       usd_per_30_days: 30
@@ -220,6 +222,8 @@ project:
     - kagent-tools_*
     owner: platform team
     project: kagent
+    resources:
+      langfuse: {}
   model-onboarding:
     data_class: internal
     deployments: true
@@ -246,6 +250,8 @@ project:
       requests_per_minute: 120
     owner: platform team
     project: open-webui
+    resources:
+      langfuse: {}
     routing: semantic
 tool:
   grafana_add_activity_to_incident:
