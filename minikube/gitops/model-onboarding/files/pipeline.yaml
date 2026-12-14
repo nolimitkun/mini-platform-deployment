@@ -1,4 +1,4 @@
-# model-onboarding-pipeline at 0ffcc7e23a08a554cc0f44217b0afbc36bef9598, rendered by its local/render.py.
+# model-onboarding-pipeline at fcd54238868399d063a6ba15d5927a7f2dbf2527, rendered by its local/render.py.
 # Written by scripts/pin-onboarding-pipeline.sh: don't edit by hand.
 apiVersion: v1
 data:
@@ -231,7 +231,7 @@ kind: WorkflowTemplate
 metadata:
   name: model-onboarding
   annotations:
-    onboarding.mini-platform/pipeline-commit: 0ffcc7e23a08a554cc0f44217b0afbc36bef9598
+    onboarding.mini-platform/pipeline-commit: fcd54238868399d063a6ba15d5927a7f2dbf2527
   namespace: model-onboarding
 spec:
   activeDeadlineSeconds: 604800
