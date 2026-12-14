@@ -239,6 +239,13 @@ project:
     placement:
     - onprem
     project: model-onboarding
+    resources:
+      bucket:
+        grants:
+          argo-artifacts: readwrite
+          model-onboarding: readwrite
+          models: write
+        quota_gb: 10
   open-webui:
     budget:
       usd_per_30_days: 50

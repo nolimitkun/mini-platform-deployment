@@ -2,14 +2,17 @@
 # Each lands under `name` in `namespace`; `path` is the Vault path when the two differ.
 externalVaultSecrets:
   # The pipeline: its gateway project key (project model-onboarding's, a copy
-  # out of the project registry's key map) and its MinIO account
-  # (minio-values.yaml, model-onboarding), under the names the workflow reads.
+  # out of the project registry's key map) and its MinIO account (project
+  # model-onboarding's bucket, with its grants on models, argo-artifacts and
+  # model-onboarding; the project registry makes it), under the names the
+  # workflow and Argo's artifact repository read.
   - name: gateway-key
     gatewayKey: model-onboarding
     field: key
     namespace: model-onboarding
   - name: s3-creds
-    path: minio-model-onboarding
+    path: project-resources/model-onboarding
+    fields: {access-key: S3_ACCESS_KEY, secret-key: S3_SECRET_KEY}
     namespace: model-onboarding
   # The serving namespaces: the read-only MinIO account vLLM streams weights
   # with, and the vLLM key the gateway sends.
