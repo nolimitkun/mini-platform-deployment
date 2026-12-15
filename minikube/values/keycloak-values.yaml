@@ -196,7 +196,7 @@ keycloakConfigCli:
         # (registry.test/portal/) logs in with the authorization code flow and
         # PKCE, the password grant gives a token on the command line, and the
         # device grant signs in a script as the person approving its link in the
-        # browser (the model onboarding pipeline's promote-catalog.sh).
+        # browser (the model onboarding pipeline's submit.sh, filing a request).
         # webOrigins: the page fetches its tokens from Keycloak cross-origin.
         - clientId: project-registry
           name: Project registry
