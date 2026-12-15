@@ -121,6 +121,28 @@ clickhouse:
   auth:
     existingSecret: langfuse-clickhouse
     existingSecretKey: password
+  # ClickHouse's own diagnostic tables had no TTL and outgrew Langfuse's data
+  # a hundredfold: trace_log (the query profiler's samples, ~21M rows a day) reached
+  # 219 GiB and text_log 29 GiB. Merging them took both CPUs and most of the
+  # memory, so Langfuse's inserts failed with "memory limit exceeded" (~300 an hour).
+  # trace_log and text_log go (the server log already goes to stdout); the other
+  # system logs keep 7 days. A table whose TTL changes is renamed to <name>_0 on
+  # the next start; the old tables are dropped by hand.
+  extraOverrides: |
+    <clickhouse>
+      <trace_log remove="1"/>
+      <text_log remove="1"/>
+      <query_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></query_log>
+      <metric_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></metric_log>
+      <asynchronous_metric_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></asynchronous_metric_log>
+      <part_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></part_log>
+      <processors_profile_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></processors_profile_log>
+      <opentelemetry_span_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></opentelemetry_span_log>
+      <query_metric_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></query_metric_log>
+      <latency_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></latency_log>
+      <error_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></error_log>
+      <asynchronous_insert_log><ttl>event_date + INTERVAL 7 DAY DELETE</ttl></asynchronous_insert_log>
+    </clickhouse>
 
 s3:
   deploy: true
