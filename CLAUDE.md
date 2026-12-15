@@ -341,7 +341,7 @@ Each entry maps a `chartPath` (under `charts/` in the charts repo, or
 | `-3` | Stateful deps (postgres, redis, qdrant, spark-operator), LWS, KServe's controller (`kserve-llmisvc-resources`) |
 | `-2` | Keycloak, Langfuse, MLflow, Trino, KServe's presets (`kserve-runtime-configs`) |
 | `-1` → `0` | MinIO, Prometheus, dcgm-exporter, Loki, Tempo, Langfuse's project jobs, then Grafana, Alloy, JupyterHub, Superset, the agentgateway controller and OPA (`opa-policy`), the model serving namespaces (`model-serving`), the PostgreSQL of agentregistry and of the project registry |
-| `1` → `2` | agentgateway's Gateway/models/policies (`agentgateway-config`), the rate-limit service, the semantic router, the project registry and agentregistry, then Open WebUI, kagent, HolmesGPT, oauth2-proxy and the agentregistry catalog |
+| `1` → `2` | agentgateway's Gateway/models/policies (`agentgateway-config`), the rate-limit service, the semantic router, the project registry and agentregistry, then Open WebUI, kagent, HolmesGPT and oauth2-proxy |
 | `3` | Open WebUI Holmes Pipe, after Holmes and its API-key mapping are healthy |
 
 All generated Applications use `automated` sync with `prune: true`,

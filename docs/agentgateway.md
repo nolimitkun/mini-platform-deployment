@@ -67,7 +67,7 @@ flowchart LR
 | Project registry | `project-registry`, `project-registry-postgresql` | Publishes both of OPA's bundles, signed with Vault Transit, to MinIO (`opa-bundles/`). Projects, agents, exceptions and the catalog (models, Google APIs, MCP tools, settings) are change requests with approvals (`gateway-projects`). A commit on the registry's `main` that changes a bundle (its `policy/`) is a policy change request, tested and replayed, published once approved (`gateway-policy`). It also publishes the `gateway-models` chart and writes the gateway's API keys to Vault. A portal at `registry.test/portal/`, and a daily snapshot of the records to the bundle store ([its design](https://github.com/nolimitkun/project-registry/blob/main/docs/design.md)) |
 | Rate-limit service | `rate-limit` (`minikube/gitops/rate-limit`) | Counts each project's requests, tokens and spend in Redis, and each key's that has limits of its own; the limits come from OPA with each request (see "Rate limits and budgets") |
 | vLLM Semantic Router | `semantic-router` | Classifies `auto` prompts into task classes for the gateway, over ext_proc (see "The semantic router") |
-| agentregistry | `agentregistry`, `agentregistry-postgresql` | The catalog of MCP servers (and later agents), at `agentregistry.test` behind the Keycloak login. Its entries live in `minikube/gitops/agentregistry-catalog/files/catalog.yaml` |
+| agentregistry | `agentregistry`, `agentregistry-postgresql` | The catalog of MCP servers (and later agents), at `agentregistry.test` behind the Keycloak login. Its entries come from the project registry: the catalog settings' `mcpServers` and the agent records, which the registry applies |
 
 Endpoints inside the cluster:
 
