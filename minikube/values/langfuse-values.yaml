@@ -137,3 +137,16 @@ s3:
     existingSecret: langfuse-s3
     rootUserSecretKey: root-user
     rootPasswordSecretKey: root-password
+  # The chart's "micro" preset (375m CPU, 384Mi) was too small: MinIO's background
+  # scanner walks every object Langfuse stores and filled the limit with file
+  # metadata cache, and the API stopped answering /minio/health/live within the
+  # probe's 25 seconds. The container was killed about 38 times a day.
+  resourcesPreset: none
+  resources:
+    requests: {cpu: 250m, memory: 512Mi}
+    limits: {cpu: "1", memory: 1Gi}
+  # Restart only after a minute without an answer, not 25 seconds.
+  livenessProbe:
+    periodSeconds: 10
+    timeoutSeconds: 10
+    failureThreshold: 6
