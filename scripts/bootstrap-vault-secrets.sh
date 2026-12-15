@@ -80,13 +80,9 @@ REDIS_PASSWORD="${REDIS_PASSWORD:-$(rand_b64)}"
 # Langfuse the key pair at mini-platform/project-resources/<project>, the registry's
 # entry. Seeded here, so the mirrors below and Alloy's copy hold that same pair from
 # the first boot, before the registry has published anything; the registry keeps a
-# pair it finds. On an upgrade the pair comes from that entry, or from the
-# pre-registry mini-platform/<project>-langfuse-project.
+# pair it finds. On an upgrade the pair comes from that entry.
 langfuse_key() {
-  local v
-  v="$(reuse_or_generate "mini-platform/project-resources/$1" "$2")"
-  [[ -n "$v" ]] || v="$(reuse_or_generate "mini-platform/$1-langfuse-project" "$2")"
-  printf '%s' "$v"
+  reuse_or_generate "mini-platform/project-resources/$1" "$2"
 }
 # Writes a project's pair into its registry entry. kv patch, not put, on an entry that
 # exists: it may hold the project's bucket credentials as well.
