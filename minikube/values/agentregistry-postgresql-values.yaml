@@ -2,6 +2,13 @@
 # rather than the chart's bundled one: that one is a dev-only StatefulSet with
 # the password hard-coded to "agentregistry". Credentials come from Vault
 # (agentregistry-postgresql-resources.yaml).
+
+# Images pinned by digest: Bitnami publishes only `latest` for free, and `latest`
+# moves. A digest overrides the chart's tag. Upgrade on purpose: a new PostgreSQL
+# major version won't start on the old data directory (dump and restore first).
+image:
+  digest: sha256:ac855a024049fc14d6b73e38ae3b53cf2d93ae69bf7c6174eda550a5de6f5227   # postgresql 18.4.0
+
 fullnameOverride: agentregistry-postgresql
 
 auth:
@@ -22,4 +29,6 @@ primary:
     limits: {memory: 512Mi}
 
 volumePermissions:
+  image:
+    digest: sha256:adae21f6ed170911d03d2cfc2c719f6767ba7c0b6a8d9476051940d55ed39244   # os-shell 5
   enabled: true

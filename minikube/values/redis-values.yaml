@@ -1,3 +1,9 @@
+# Images pinned by digest: Bitnami publishes only `latest` for free, and `latest`
+# moves. A digest overrides the chart's tag. Upgrade on purpose, after reading the
+# release notes (same as the PostgreSQL releases).
+image:
+  digest: sha256:1347d526ecec0c6537e99eac09e7c3405c21664f6044ff60e78b0898da37abd2   # redis 8.6.3
+
 architecture: standalone
 
 auth:
@@ -6,5 +12,7 @@ auth:
   existingSecretPasswordKey: redis-password
 
 metrics:
+  image:
+    digest: sha256:3326f940f59cd06f0a96aeca2ab78c02b1dd2fd209a8d52b0317c4c3a24530b1   # redis-exporter 1.84.0
   enabled: true
 
