@@ -1,6 +1,6 @@
 # Stand-in for the approval sensor (Argo Events): the ONLY identity that may record
-# a gate decision and resume a workflow in model-onboarding. local/scripts/approve.sh
-# acts as this service account (kubectl/argo --as).
+# a gate decision and resume a workflow in model-onboarding. The project registry
+# acts as this service account (impersonation) when an approver decides a gate in it.
 apiVersion: v1
 kind: ServiceAccount
 metadata: {name: onboarding-approver, namespace: model-onboarding}

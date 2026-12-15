@@ -40,8 +40,10 @@ rules:
     resources: [llminferenceservices]
     verbs: [get, list, watch, create, update, patch, delete]
   - apiGroups: [""]
-    resources: [configmaps]             # <name>-previous-release (rollback)
-    verbs: [get, create, update, patch]
+    # <name>-previous-release (rollback); gpu-handover-<workflow> (free-gpu / restore-gpu,
+    # deleted when the GPU is given back)
+    resources: [configmaps]
+    verbs: [get, create, update, patch, delete]
   - apiGroups: [""]
     resources: [pods, pods/log]
     verbs: [get, list, watch]
