@@ -1,8 +1,9 @@
 # Argo WorkflowTemplate — model onboarding pipeline (skeleton)
 # Images marked registry.internal/... are placeholders for your own tool images.
-# Usage:
-#   argo submit --from workflowtemplate/model-onboarding \
-#     -p hf-repo=meta-llama/Llama-3.1-8B-Instruct -p hf-revision=<sha> -p vllm-version=v0.x.y
+# Usage: file an onboarding request in the project registry (portal, or
+# local/scripts/submit.sh) with hf-repo, hf-revision, vllm-version and baseline-class.
+# Once its approvers decide it, the registry submits this template, decides its gates
+# and files the catalog release. Nobody submits it by hand.
 #
 # Topology: this workflow runs in a TOOLS cluster (no GPU). HPRD and prod are separate
 # clusters serving with KServe LLMInferenceService, reached only through the platform's
@@ -71,6 +72,11 @@ spec:
         value: "h100x1"
       # LLMInferenceService spec.parallelism (tensor / pipeline / data / dataLocal / expert).
       # Multi-node (pipeline > 1 or data > dataLocal) adds the worker spec (LWS).
+      # "true" on a node whose only GPU serves prod: after the security gate the run
+      # scales prod-namespace to 0 for tuning and HPRD, and its exit handler gives the GPU
+      # back to those models (the run's own prod release ends at 0). scripts/gpu_handover.py
+      - name: free-gpu
+        value: "false"
       - name: parallelism
         value: '{"tensor": 1}'
       # --- clusters ---
@@ -286,6 +292,12 @@ spec:
             template: human-gate
             depends: "notify-gate-security"
             arguments: {parameters: [{name: gate, value: "security"}]}
+          # one GPU: borrow it from prod, now that the run is cleared to use it
+          - name: free-gpu
+            template: gpu-handover
+            depends: "gate-security"
+            when: "{{workflow.parameters.free-gpu}} == true"
+            arguments: {parameters: [{name: action, value: free}]}
           # --- tuning + reference eval: ONE GPU pod, cached ---
           # Every vLLM start is a full weights load + compile; for a TB-class model
           # that dominates the run. So: no GPU at all on a cache hit, and on a miss the
@@ -295,7 +307,7 @@ spec:
           # pod and a start of its own.
           - name: tune-cache
             template: tune-cache
-            depends: "gate-security"
+            depends: "free-gpu"
             arguments:
               parameters:
                 - {name: runtime-digest, value: "{{tasks.sync-runtime.outputs.parameters.digest}}"}
@@ -530,6 +542,37 @@ spec:
               parameters:
                 - name: message
                   value: "{{workflow.outputs.parameters.model-id}} is in prod (run {{workflow.name}}): smoke test passed, baselines promoted."
+          # one GPU: give it back to the models free-gpu scaled down, whatever the outcome.
+          # In this group, not a later one: a later group would not run if a step here
+          # failed. Until the HPRD candidate is gone the prod pod just waits for the GPU.
+          - name: restore-gpu
+            template: gpu-handover
+            when: "{{workflow.parameters.free-gpu}} == true"
+            arguments: {parameters: [{name: action, value: restore}]}
+
+    # free-gpu / restore-gpu (scripts/gpu_handover.py). The workflow's service account may
+    # patch LLMInferenceServices and ConfigMaps in the prod namespace (gitops RBAC).
+    - name: gpu-handover
+      inputs:
+        parameters: [{name: action}]
+      retryStrategy: {limit: 3, retryPolicy: Always}
+      container:
+        image: registry.internal/tools/gitops-cli:latest
+        command: [sh, -c]
+        env:
+          - {name: INPUT_ACTION, value: "{{inputs.parameters.action}}"}
+          - {name: WF_PROD_NAMESPACE, value: "{{workflow.parameters.prod-namespace}}"}
+          - {name: RUN_NAME, value: "{{workflow.name}}"}
+          - {name: OUT_MODEL_SLUG, value: "{{workflow.outputs.parameters.model-slug}}"}
+        args:
+          - |
+            python3 /scripts/gpu_handover.py "${INPUT_ACTION}" \
+              --namespace "${WF_PROD_NAMESPACE}" --workflow "${RUN_NAME}" \
+              --release "${OUT_MODEL_SLUG}"
+        volumeMounts: [{name: gpu-handover, mountPath: /scripts}]
+      volumes:
+        - name: gpu-handover
+          configMap: {name: gpu-handover-script}
 
     - name: gitops-undeploy
       inputs:
@@ -660,6 +703,8 @@ spec:
           value: '{{workflow.parameters.baseline-class}}'
         - name: WF_GPU_PROFILE
           value: '{{workflow.parameters.gpu-profile}}'
+        - name: WF_FREE_GPU
+          value: '{{workflow.parameters.free-gpu}}'
         - name: WF_PARALLELISM
           value: '{{workflow.parameters.parallelism}}'
         - name: WF_HPRD_GATEWAY_URL

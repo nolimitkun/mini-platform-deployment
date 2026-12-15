@@ -138,7 +138,7 @@ flowchart TD
 - **谁能审批**（本地已实现，见 mini-platform-deployment 的 `minikube/gitops/model-onboarding` chart：`approval-rbac.yaml`、`argo-server-readonly.yaml`）：
   - 只有 sensor 的 SA 有 workflow 的 update 权限（resume）；Argo Server 的角色只读，UI 上无法 resume。
   - `approval-*` ConfigMap 由 ValidatingAdmissionPolicy 保护，只有 sensor 的 SA 能创建、修改，集群管理员直接 `kubectl create` 也会被拒，伪造的审批记录过不了 gate-check。
-- **在 project registry 里审批**（平台上已实现）：通过 registry 提交的运行，gate 在 registry 里决定（门户 Onboarding 页，或 `POST /onboarding/<id>/gates/<gate>`）：安全 gate 由安全团队、上线 gate 由平台团队审批，提交人不能审批自己的运行。registry 以 sensor 的 SA（`onboarding-approver`，模拟身份）写入同一个 `approval-*` ConfigMap 并 resume，gate-check 和准入策略都不变。`local/scripts/approve.sh` 只作为不经过 registry 时的备用办法。
+- **在 project registry 里审批**（平台上已实现）：通过 registry 提交的运行，gate 在 registry 里决定（门户 Onboarding 页，或 `POST /onboarding/<id>/gates/<gate>`）：安全 gate 由安全团队、上线 gate 由平台团队审批，提交人不能审批自己的运行。registry 以 sensor 的 SA（`onboarding-approver`，模拟身份）写入同一个 `approval-*` ConfigMap 并 resume，gate-check 和准入策略都不变。这是唯一的审批途径，没有绕过 registry 的脚本。
 - **Gate 1（安全）**：看静态扫描、镜像扫描、兼容性检查的结果。
 - **Gate 2（上线）**：看模型页上的完整评测结果。
 
@@ -326,10 +326,10 @@ s3://<bucket>/model-pages/<slug>/
 │   │                                # 平台（mini-platform-deployment 的 model-onboarding app）按 commit 固定这份渲染结果
 │   ├── images/  runtimes/           # 工具镜像与 vLLM 运行时的构建
 │   ├── gitops-promote/              # 用 kubectl 代替 Git + ArgoCD 部署
-│   ├── catalog_promote.py           # 向项目 registry 提交 catalog 变更
+│   ├── registry_client.py           # 向项目 registry 提交 onboarding 申请（submit.sh 用）
 │   ├── data/                        # 流量画像与领域评测集生成
 │   └── scripts/                     # setup.sh（只做 Argo CD 做不了的：CA、节点信任、CoreDNS、工具镜像、测试数据）、
-│                                    # submit.sh、approve.sh、promote-catalog.sh、teardown.sh、watch.py
+│                                    # submit.sh（提交 registry 申请）、teardown.sh、watch.py
 └── requirements.txt
 ```
 
@@ -345,17 +345,18 @@ pytest -q
 # 部署到 workflows 所在的 namespace（脚本会打包成 ConfigMap）
 kubectl apply -k . -n <namespace>
 
-# 启动一次 onboarding：在平台上，向 project registry 提交申请（门户 Onboarding 页，
-# 或 POST /onboarding/<id>，spec.parameters 就是下面这些 workflow 参数）。平台团队和
+# 启动一次 onboarding：只能通过 project registry 提交申请（门户 Onboarding 页，
+# 或 POST /onboarding/<id>，spec.parameters 就是 workflow 参数，例如
+# hf-repo=meta-llama/Llama-3.1-8B-Instruct、hf-revision=<40 位 commit sha>、
+# vllm-version=<vLLM 版本 tag>、baseline-class=s、traffic-profile=rag）。平台团队和
 # 安全团队批准后，registry 提交 workflow、跟踪进度、在 registry 里审批 gate；带
 # catalog-name 的运行成功后，registry 把这个版本作为 catalog 变更申请提交（新名字是
-# auto: false 的 KServe 模型）。不经过 registry 时，直接提交：
-argo submit --from workflowtemplate/model-onboarding -n <namespace> \
-  -p hf-repo=meta-llama/Llama-3.1-8B-Instruct \
-  -p hf-revision=<40 位 commit sha> \
-  -p vllm-version=<vLLM 版本 tag> \
-  -p traffic-profile=rag
+# auto: false 的 KServe 模型）。本地：local/scripts/submit.sh 提交同样的申请。
 ```
+
+单卡节点（`free-gpu=true`，本地渲染的默认值）：安全 gate 通过后，`free-gpu` 把 prod
+namespace 里所有 LLMInferenceService 缩到 0 并记下副本数；运行结束时（不论成败）退出处理里的
+`restore-gpu` 把本次运行的 prod 版本缩到 0，再把之前的模型恢复到原副本数（`scripts/gpu_handover.py`）。
 
 ### 主要参数
 
@@ -375,7 +376,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `weights-pvc-rw` | `model-weights-rw` | 工具集群的工作卷：下载、扫描 |
 | `weights-bucket` / `weights-s3-endpoint` | `models` / `http://minio.internal:9000` | 权重发布到哪里、serving 从哪里读 |
 | `load-format` | `runai_streamer` | vLLM 权重加载方式（S3 模式必须是 runai） |
-| `serving-config` | `{}` | 这个模型在这类硬件上固定的 vLLM 参数（JSON，flag → 值，`true` = `--flag`）：每次启动（参考评测、trial）和上线都带上，不参与搜索，计入调优缓存 key。例如显存放不下 CUDA graph 时 `{"enforce-eager": true}` |
+| `serving-config` | `{}` | 这个模型在这类硬件上固定的 vLLM 参数（JSON，flag → 值，`true` = `--flag`）：每次启动（参考评测、trial）和上线都带上，不参与搜索，计入调优缓存 key。例如显存放不下 CUDA graph 时 `{"enforce-eager": true}`。写 `trust-remote-code` 需要同时 `allow-remote-code=true`，否则 `prepare` 拒绝 |
 | `compile-cache-pvc` | `vllm-compile-cache` | 各 serving 集群的编译缓存 |
 | `serving-stack` | `kserve-v0.21.0` | 记入调优缓存 key |
 | `traffic-profile` | `rag` | 调优与压测共用 |
@@ -393,6 +394,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 | `baseline-class` | 无，必填 | 评测基线按规模分档：`xs` < 4B、`s` 4–15B、`m` 15–70B、`l` 70–250B、`xl` > 250B（量化前的总参数量）。基线存放在 `<kind>-baselines/<class>/current/`，晋升时也只替换同档的基线 |
 | `license-allowlist` | `apache-2.0,mit,llama3.x,gemma` | 不在列表中 → 告警 |
 | `allow-pickle` / `allow-remote-code` | `false` | 仅在评审通过后放行 |
+| `free-gpu` | `false` | `true`：单卡节点，安全 gate 后借用 prod 的 GPU，结束时归还（本地渲染默认 `true`） |
 | `reference-device` | `auto` | recipe 和上游 CI 里查找用的硬件名；auto = `gpu-profile` 前缀（`h200x8` → `h200`，忽略标点：`rtx5090` = `rtx_5090`） |
 | `upstream-precision` | `auto` | 上游对比用的精度；auto = 从 `config.json` 推断 |
 | `upstream-window-days` | `60` | 只用这段时间内的上游记录 |
@@ -418,7 +420,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] 所有工具镜像镜像到内部仓库，替换成 `@sha256:` 引用；配置准入策略
 - [ ] 实现审批 sensor（Argo Events）：写入 `approval-<workflow>-<gate>` ConfigMap → resume `wait` 节点；校验四眼原则
 - [ ] RBAC：只有 sensor 的 service account 能 resume workflow
-- [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --transaction WORKFLOW --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback --transaction WORKFLOW`。每个 transaction 在首次部署前记录上一版本（或没有上一版本），重试保留该记录；部署失败和 smoke test 失败都走同一 transaction 的回滚；`--env prod --catalog MODEL --served-model ID --transaction WORKFLOW --out FILE`：在 project registry 里提变更申请，把 catalog 里 MODEL 的 `deployment`、`servedModel` 指向这个版本，变更记录写到 FILE（本地只写记录，变更由 `local/scripts/promote-catalog.sh` 在宿主机上以操作者身份提交）。gitops-cli 镜像需要 python3
+- [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --transaction WORKFLOW --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback --transaction WORKFLOW`。每个 transaction 在首次部署前记录上一版本（或没有上一版本），重试保留该记录；部署失败和 smoke test 失败都走同一 transaction 的回滚；`--env prod --catalog MODEL --served-model ID --transaction WORKFLOW --out FILE`：在 project registry 里提变更申请，把 catalog 里 MODEL 的 `deployment`、`servedModel` 指向这个版本，变更记录写到 FILE（本地只写记录，运行成功后由 project registry 提交变更申请）。gitops-cli 镜像需要 python3
 - [ ] 每个 serving 集群：KServe（LLMInferenceService）、RWX 编译缓存 PVC；平台提供 namespace、agentgateway（打开 inference extension，listener 放行 serving namespace）、Secret `model-weights-s3` 和 `model-serving-key`
 - [ ] 平台：项目 `model-onboarding`（`deployments: true`），其 key 下发到 Secret `gateway-key`；MinIO `models` bucket（versioning + object locking）；流水线的 MinIO 账号是项目 registry 为该项目建的（bucket 授权：`models` 只写不删，`argo-artifacts`、`model-onboarding` 读写），vLLM 的只读账号由平台提供
 - [ ] 工具集群：工作卷的读写 PV/PVC；HPRD 调优用的 kubeconfig（只授予 HPRD namespace 里 llminferenceservices 和 pods 的权限）放进 Secret `hprd-tune-kubeconfig`

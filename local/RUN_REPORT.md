@@ -216,7 +216,7 @@ Run 6 的关键结果：
 | deploy-prod | 3 m 03 s | 2 m 44 s |
 | 全流程 | 22 m 25 s | 22 m 21 s |
 
-- C4 → prod 首次部署；D 在 prod 已存在时覆盖部署：`submit.sh` 先把 prod 缩到 0 让出 GPU，deploy-prod 渲染的清单 `replicas: 1` 恢复服务，并把被替换的版本存进 `<name>-previous-release`。
+- C4 → prod 首次部署；D 在 prod 已存在时覆盖部署：`submit.sh` 先把 prod 缩到 0 让出 GPU（2026-12 起由 workflow 的 `free-gpu` / `restore-gpu` 做），deploy-prod 渲染的清单 `replicas: 1` 恢复服务，并把被替换的版本存进 `<name>-previous-release`。
 - 发现的问题（本地脚本，已修复）：保存的"上一版本"是缩容后的 `replicas: 0`，回滚会把 prod 回到 0 个 pod。`submit.sh` 现在把原副本数记在注解 `onboarding.local/scaled-down-from` 上，gitops-promote 保存上一版本时还原它。真实 GitOps 回滚到上一个 commit，不受影响。集群里 D 已经保存的那份 ConfigMap 仍是 `replicas: 0`（修正它的操作被权限拦下，待用户处理）；回滚路径本身尚未实测。
 - 操作失误（C3）：重新 apply 模板时漏了 `-n model-onboarding`，新模板进了 `default`，C3 用的是旧模板；Gate 2 否决并注明原因，`default` 里误建的 11 个对象已删除。
 
@@ -282,7 +282,7 @@ Qwen2.5-0.5B gsm8k 5-shot，按上游口径：
 | 清单项 | 本次状态 |
 |---|---|
 | 工具镜像按 digest 引用 + 准入策略 | ✗ 本地仍然用 `:latest`；vLLM runtime 已按 digest 引用 ✔ |
-| 审批 sensor + 四眼原则 | ◐ 由 `local/scripts/approve.sh` 加 `onboarding-approver` SA 代替；四眼原则在本地以 `ALLOW_SELF_APPROVAL` 显式记录 |
+| 审批 sensor + 四眼原则 | ✔ 由 project registry 代替（2026-12：门户 Onboarding 页审批，以 `onboarding-approver` SA 写审批记录，提交人不能审批自己的运行）；`approve.sh` 已删除 |
 | 只允许 sensor SA resume | ✔ 用 RBAC、只读 Argo Server 和 VAP 实现，并已实测（§4 第 4 条） |
 | `gitops-promote` | ◐ `local/gitops-promote` 实现了完整的参数契约，但用 kubectl 代替 Git + ArgoCD |
 | publish 开 PR | ✗ 仍然只推送分支 |
@@ -297,9 +297,8 @@ Qwen2.5-0.5B gsm8k 5-shot，按上游口径：
 ```bash
 local/scripts/platform-gpu.sh free        # 暂停 Argo CD 自动同步，把平台的 vLLM 缩到 0
 local/scripts/setup.sh                    # 部署全部组件（幂等）
-HF_REPO=Qwen/Qwen2.5-1.5B-Instruct local/scripts/submit.sh
-local/scripts/approve.sh <wf> security approved "…"   # Gate 1
-local/scripts/approve.sh <wf> prod approved "…"       # Gate 2
+HF_REPO=Qwen/Qwen2.5-1.5B-Instruct local/scripts/submit.sh   # 2026-12 起：提交 registry 申请
+# 申请、Gate 1、Gate 2 都在 registry 门户审批（Onboarding 页）；GPU 由运行自己借用和归还（free-gpu）
 local/scripts/teardown.sh                 # 清理，并把 GPU 还给平台
 
 # 界面（需要先 port-forward）

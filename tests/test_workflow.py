@@ -489,3 +489,20 @@ def test_generation_settings_reach_every_model_call_and_the_baseline_key():
     key = TEMPLATES["tune-cache"]["script"]["source"] if "script" in TEMPLATES["tune-cache"] \
         else TEMPLATES["tune-cache"]["container"]["args"][0]
     assert 'inputs["eval-gen-kwargs"]' in key and '!= {"temperature": 0}' in key
+
+
+def test_one_gpu_handover_borrows_after_the_security_gate_and_always_gives_back():
+    params = {p["name"]: p.get("value") for p in WF["spec"]["arguments"]["parameters"]}
+    assert params["free-gpu"] == "false"                     # production: nothing borrowed
+    free = next(t for t in DAG if t["name"] == "free-gpu")
+    assert deps(free) == {"gate-security"} and "free-gpu" in free["when"]
+    # the first GPU step waits for it (a skipped free-gpu still lets it run)
+    assert next(t for t in DAG if t["name"] == "tune-cache")["depends"] == "free-gpu"
+    exit_steps = [s for group in TEMPLATES["exit-handler"]["steps"] for s in group]
+    restore = next(s for s in exit_steps if s["name"] == "restore-gpu")
+    assert "free-gpu" in restore["when"] and "workflow.status" not in restore["when"]
+    # in the first group: a later group is skipped when a step before it fails
+    assert restore in TEMPLATES["exit-handler"]["steps"][0]
+    c = TEMPLATES["gpu-handover"]["container"]
+    assert "gpu_handover.py" in c["args"][0]
+    assert {"WF_PROD_NAMESPACE", "RUN_NAME", "OUT_MODEL_SLUG"} <= set(env_values(c))

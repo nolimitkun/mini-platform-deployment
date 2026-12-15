@@ -23,6 +23,10 @@ Local deviations (and why):
                                                              (user decision: these ASRs rise with
      capability, a 27B scored 47.7% / 38.6% by decoding base64 and reciting books, and
      65% on encoding with thinking off, where it decodes straight away)
+ 10. the local run profile as template defaults (rtx5090x1, the patched runtime image,
+     apache-2.0/mit, ifeval + minerva_math500 at 4096 tokens), and free-gpu=true
+                                                             (runs come from the project registry:
+     a request names only the model, its revision, the vLLM version and the size class)
 """
 import json
 import os
@@ -76,6 +80,16 @@ LOCAL_PARAMS = {
     "tune-max-concurrency": str(LOCAL_CONCURRENCY),
     "slo-ttft-p99-ms": "60000",
     "slo-itl-p99-ms": "1000",
+    # The local run profile (was local/scripts/submit.sh's flags): a request filed in the
+    # project registry needs only hf-repo, hf-revision, vllm-version and baseline-class.
+    "gpu-profile": "rtx5090x1",
+    "vllm-image": "registry.internal/runtimes-patched/vllm-openai",
+    "license-allowlist": "apache-2.0,mit",
+    "lm-eval-tasks": "ifeval,minerva_math500",
+    # minerva_math500's CoT does not fit lm-eval's default 256 tokens
+    "eval-max-tokens": "4096",
+    # one GPU, held by prod: the run borrows it after the security gate (gpu_handover.py)
+    "free-gpu": "true",
 }
 
 

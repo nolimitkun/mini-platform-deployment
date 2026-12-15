@@ -51,6 +51,9 @@ configMapGenerator:
   - name: tune-cache-script
     options: {immutable: true, labels: {onboarding/config-name: tune-cache-script}}
     files: [scripts/tune_cache.py]
+  - name: gpu-handover-script        # free-gpu, restore-gpu
+    options: {immutable: true, labels: {onboarding/config-name: gpu-handover-script}}
+    files: [scripts/gpu_handover.py]
 
   # --- GPU semaphore: max concurrent GPU pods (tune, which also runs the reference eval) per profile,
   #     across all onboardings. Keys must match the gpu-profile parameter. ---

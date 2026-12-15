@@ -1,35 +1,39 @@
 #!/usr/bin/env bash
-# Submits one onboarding run with the local defaults (small model, small eval budget).
-#   local/scripts/submit.sh [extra argo submit args...]
+# Files one onboarding request in the project registry, with the local defaults (small model).
+#   local/scripts/submit.sh [--param NAME=VALUE ...] [--note TEXT]
+#
+# The registry is the only way to start a run: the request waits for the platform team and
+# security, then the registry submits the WorkflowTemplate, runs the security and prod gates
+# (decided in the portal's Onboarding tab, four-eyes) and files the release for the catalog.
+# The pinned bundle carries the local run profile (local/render.py LOCAL_PARAMS: rtx5090x1,
+# the patched runtime image, the small eval budget, free-gpu=true), so this names only the model.
+#
+# Environment:
+#   HF_REPO          the model (default Qwen/Qwen2.5-0.5B-Instruct)
+#   HF_REVISION      its commit (default: the repository's head, asked from huggingface.co)
+#   VLLM_VERSION     the vLLM release (default v0.32.0)
+#   BASELINE_CLASS   evaluation size class: xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B
+#                    (total parameters before quantization; default xs, the 0.5B's)
+#   ONBOARDING_ID    the request's id (default: the repository's name and the revision's
+#                    first 7 characters, lowercased)
+#   EVAL_THINKING    on / off; on needs a larger EVAL_MAX_TOKENS than the default 4096
+#   EVAL_MAX_TOKENS  the evaluation generation budget (bundle default 4096)
+#   REGISTRY_URL, REGISTRY_TOKEN, KEYCLOAK_URL   see local/registry_client.py
+#
+# One GPU: the run scales model-prod to 0 after the security gate and gives the GPU back
+# when it ends, its own prod release scaled to 0 (scripts/gpu_handover.py).
 set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 REPO="${HF_REPO:-Qwen/Qwen2.5-0.5B-Instruct}"
 REV="${HF_REVISION:-$(curl -fsS "https://huggingface.co/api/models/$REPO" | python3 -c 'import json,sys; print(json.load(sys.stdin)["sha"])')}"
 VLLM="${VLLM_VERSION:-v0.32.0}"
-# The runtime repository: upstream, or the patched rebuild (local/scripts/build-runtime.sh)
-VLLM_IMAGE="${VLLM_IMAGE:-registry.internal/runtimes-patched/vllm-openai}"
-# Size class for the evaluation baselines (xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B,
-# total parameters before quantization); the 0.5B default is xs.
 BASELINE_CLASS="${BASELINE_CLASS:-xs}"
-# Evaluation generation budget: minerva_math500's CoT does not fit lm-eval's default 256
-# tokens (a 27B scored 0/8 at 256, 7/8 at 4096). EVAL_THINKING=on needs a larger budget
-# than the 27B's local max-model-len 8192 allows for math (6/8 answers empty at 6144).
-# One GPU: tuning trials and the HPRD candidate need the GPU the prod release holds.
-# deploy-prod brings prod back (the rendered manifest has replicas: 1); a run that stops
-# earlier leaves prod at 0 until the next successful run or a manual scale.
-# The original count is kept in an annotation: gitops-promote saves the release being
-# replaced for rollback, and must not save this temporary 0.
-for svc in $(kubectl -n model-prod get llminferenceservice -o name 2>/dev/null); do
-  replicas="$(kubectl -n model-prod get "$svc" -o jsonpath='{.spec.replicas}')"
-  [[ "$replicas" == 0 ]] && continue
-  echo "single GPU: scaling $svc to 0 for this run (was ${replicas:-1})"
-  kubectl -n model-prod annotate "$svc" --overwrite "onboarding.local/scaled-down-from=${replicas:-1}"
-  kubectl -n model-prod patch "$svc" --type merge -p '{"spec":{"replicas":0}}'
-done
-argo submit -n model-onboarding --from workflowtemplate/model-onboarding \
-  -p hf-repo="$REPO" -p hf-revision="$REV" -p vllm-version="$VLLM" -p vllm-image="$VLLM_IMAGE" \
-  -p baseline-class="$BASELINE_CLASS" \
-  -p gpu-profile=rtx5090x1 -p traffic-profile=rag \
-  -p license-allowlist="apache-2.0,mit" \
-  -p lm-eval-tasks="ifeval,minerva_math500" \
-  -p eval-max-tokens="${EVAL_MAX_TOKENS:-4096}" -p eval-thinking="${EVAL_THINKING:-}" \
-  "$@"
+if [[ -z "${ONBOARDING_ID:-}" ]]; then
+  name="$(tr 'A-Z._' 'a-z--' <<<"${REPO#*/}" | tr -cd 'a-z0-9-' | cut -c1-31 | sed 's/-*$//')"
+  ONBOARDING_ID="${name}-${REV:0:7}"
+fi
+args=(--param "hf-repo=$REPO" --param "hf-revision=$REV" --param "vllm-version=$VLLM"
+      --param "baseline-class=$BASELINE_CLASS")
+[[ -n "${EVAL_THINKING:-}" ]] && args+=(--param "eval-thinking=$EVAL_THINKING")
+[[ -n "${EVAL_MAX_TOKENS:-}" ]] && args+=(--param "eval-max-tokens=$EVAL_MAX_TOKENS")
+exec python3 "$ROOT/local/registry_client.py" onboard --id "$ONBOARDING_ID" "${args[@]}" "$@"

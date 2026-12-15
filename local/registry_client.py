@@ -1,38 +1,29 @@
 #!/usr/bin/env python3
-"""Points one KServe model of the platform catalog at a new release, as a project
-registry change request.
+"""Files a model onboarding request in the project registry: the only way to start a run.
 
-    catalog_promote.py CHANGE_JSON
+    registry_client.py onboard --id ID --param NAME=VALUE ... [--note TEXT]
 
-CHANGE_JSON is a run's catalog-change output (gitops-promote --catalog):
-{"catalog": NAME, "deployment": "<namespace>/<slug>", "servedModel": ID, "transaction": WF}.
-
-The catalog is the project registry's records (its /models), not a file in a repository:
-this files `PATCH /models/<NAME>` with only the record's `deployment` and `servedModel`,
-which the registry's approvers then decide on (a deployment change needs the platform
-team and security). The registry checks it as any change: the records must render, and
-a change that would move a project's model "auto" onto a deployment nobody serves is
-refused. A model that is not in the catalog, or not provider KServe, is refused here:
-adding one is a platform decision (placement, price), not a release.
+The request is a record (`POST /onboarding/<ID>`, spec {parameters, note}) that the
+registry's approvers decide like any change: the platform team, and security for a new
+run. Once approved, the registry submits the WorkflowTemplate, runs its gates (decided in
+the portal's Onboarding tab) and files the release for the catalog when the run succeeds.
+The parameters a request leaves out take the template's defaults; the platform's pinned
+bundle carries the local run profile (local/render.py LOCAL_PARAMS).
 
 Signing in, as you: REGISTRY_TOKEN if set (an access token of the registry's client),
 else Keycloak's device login: it prints a link and a code to approve in the browser
-where you are signed in to the platform. Proposing a catalog change needs the platform
-team (platform-admins).
+where you are signed in to the platform.
 
     REGISTRY_URL   the registry (default http://registry.test); its /portal/config.json
                    says where Keycloak is and which client to sign in to
     KEYCLOAK_URL   reach Keycloak here instead of at the issuer's host (a port-forward),
                    still as that host
 
-A run the project registry submitted (an onboarding request) needs none of this: the
-registry files its release itself once the run succeeds, a new name included (as a
-KServe model with auto: false). This script is for a run submitted outside the registry.
-
-Exit status: 0 change filed, 3 the record already points at the release, 1 refused.
+Exit status: 0 request filed, 1 refused.
 """
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import json
@@ -44,24 +35,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 
-NOTHING_TO_DO = 3
-DEPLOYMENT = re.compile(r"[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*")
+ID = re.compile(r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?")
 
 
 class Refused(Exception):
-    """The promotion can't be filed; the message says why."""
+    """The request can't be filed; the message says why."""
 
-
-def check(change: dict) -> None:
-    if not DEPLOYMENT.fullmatch(change.get("deployment") or ""):
-        raise Refused(f"deployment must be namespace/name: {change.get('deployment')!r}")
-    served = change.get("servedModel") or ""
-    if not served or any(c.isspace() for c in served):
-        raise Refused("servedModel must be a single non-empty token")
-    if not change.get("catalog"):
-        raise Refused("the change names no catalog model")
 
 
 class HTTP:
@@ -139,53 +119,47 @@ def sign_in(registry_url: str, env=os.environ) -> str:
                         issuer.path.rstrip("/"), cfg.get("clientId") or "project-registry")
 
 
-def promote(registry: HTTP, change: dict, out=sys.stdout) -> dict | None:
-    """Files the change request; None when the record already points at the release."""
-    check(change)
-    name = change["catalog"]
-    status, record = registry.call("GET", f"/models/{urllib.parse.quote(name)}")
-    if status == 404:
-        raise Refused(f"the catalog has no model {name!r}: add it on the platform first")
-    if status != 200:
-        raise Refused(f"reading model {name!r} from the registry: {status} {record.get('detail', record)}")
-    spec = record.get("spec") or {}
-    if spec.get("provider") != "KServe":
-        raise Refused(f"catalog model {name!r} is not provider KServe")
-    if (spec.get("deployment"), spec.get("servedModel")) == (change["deployment"], change["servedModel"]):
-        print(f"catalog model {name} already points at {change['deployment']}", file=out)
-        return None
-    comment = (f"Release of the model onboarding pipeline run {change.get('transaction')} "
-               f"(prod, smoke-tested): {change['deployment']}, served as {change['servedModel']}.")
-    status, filed = registry.call("PATCH", f"/models/{urllib.parse.quote(name)}", body={
-        "spec": {"deployment": change["deployment"], "servedModel": change["servedModel"]}, "comment": comment})
-    if status == 403:
-        raise Refused(f"the registry refused: {filed.get('detail')} (a catalog change is the platform team's)")
-    if status != 200:
+def file_onboarding(registry: HTTP, oid: str, parameters: dict[str, str], note: str = "",
+                    out=sys.stdout) -> dict:
+    """Files the onboarding request; the registry checks its shape (onboarding.validate)."""
+    if not ID.fullmatch(oid):
+        raise Refused(f"the id {oid!r} must be a DNS label of at most 40 characters")
+    spec = {"parameters": parameters, **({"note": note} if note else {})}
+    status, filed = registry.call("POST", f"/onboarding/{urllib.parse.quote(oid)}", body={"spec": spec})
+    if status not in (200, 201):
         detail = filed.get("detail")
         raise Refused(f"the registry refused ({status}): {detail if isinstance(detail, str) else json.dumps(detail)}")
-    moves = ((filed.get("replay_report") or {}).get("auto") or {}).get("moves") or []
-    print(f"filed change {filed['id']}: catalog model {name} -> {change['deployment']} "
-          f"({filed['state']}; approvals: {', '.join(filed.get('required_approvals') or [])})", file=out)
-    for m in moves:
-        print(f"  auto for {m['project']}{' (' + m['task'] + ')' if m.get('task') else ''}: "
-              f"{m.get('before')} -> {m.get('after')}", file=out)
+    print(f"filed change {filed['id']}: onboarding {oid} ({filed['state']}; approvals: "
+          f"{', '.join(filed.get('required_approvals') or [])})", file=out)
     print(f"  {registry.base}/portal/#/changes/{filed['id']}", file=out)
+    print(f"  once approved: {registry.base}/portal/#/onboarding/{oid}", file=out)
     return filed
 
 
-def main() -> int:
-    if len(sys.argv) != 2:
-        print(__doc__, file=sys.stderr)
-        return 1
-    change = json.loads(Path(sys.argv[1]).read_text())
+def param(text: str) -> tuple[str, str]:
+    name, sep, value = text.partition("=")
+    if not sep or not name:
+        raise argparse.ArgumentTypeError(f"{text!r} is not NAME=VALUE")
+    return name, value
+
+
+def main(argv=None) -> int:
+    p = argparse.ArgumentParser(description="Files a model onboarding request in the project registry.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    o = sub.add_parser("onboard")
+    o.add_argument("--id", required=True, help="the request's id (a DNS label, at most 40 characters)")
+    o.add_argument("--param", type=param, action="append", default=[], help="a workflow parameter, NAME=VALUE")
+    o.add_argument("--note", default="")
+    a = p.parse_args(argv)
     registry_url = os.environ.get("REGISTRY_URL", "http://registry.test")
     try:
-        check(change)
-        filed = promote(HTTP(registry_url, sign_in(registry_url)), change)
+        if not ID.fullmatch(a.id):
+            raise Refused(f"the id {a.id!r} must be a DNS label of at most 40 characters")
+        file_onboarding(HTTP(registry_url, sign_in(registry_url)), a.id, dict(a.param), a.note)
     except Refused as e:
         print(e, file=sys.stderr)
         return 1
-    return 0 if filed else NOTHING_TO_DO
+    return 0
 
 
 if __name__ == "__main__":

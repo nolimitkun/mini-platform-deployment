@@ -47,11 +47,25 @@ def test_default_inputs_and_long_trial_names(params):
     ("catalog-name", "Qwen 3"), ("catalog-name", "../models"), ("catalog-name", "x; id"),
     ("eval-thinking", "yes"), ("eval-max-tokens", "0"), ("eval-max-tokens", "1e4"),
     ("eval-max-tokens", "999999"),
+    ("free-gpu", "yes"),
+    ("serving-config", '{"trust-remote-code": true}'),
+    ("serving-config", '{"trust-remote-code": "true"}'),
 ])
 def test_invalid_inputs_are_rejected_before_identifiers(params, key, value):
     params[key] = value
     with pytest.raises((ValueError, TypeError)):
         identifiers(params)
+
+
+def test_trust_remote_code_in_serving_config_needs_the_exception(params):
+    params["serving-config"] = json.dumps({"trust-remote-code": True})
+    with pytest.raises(ValueError, match="allow-remote-code=true"):
+        identifiers(params)
+    params["allow-remote-code"] = "true"
+    identifiers(params)                       # the audited exception lets it through
+    params["serving-config"] = json.dumps({"trust-remote-code": False, "enforce-eager": True})
+    params["allow-remote-code"] = "false"
+    identifiers(params)                       # turning it off is always fine
 
 
 def test_quotes_in_structured_data_remain_data(params):

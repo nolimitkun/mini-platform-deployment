@@ -111,7 +111,7 @@ def test_invalid_image_lock_fails_before_rendering(tmp_path, mapping):
 
 
 @pytest.mark.parametrize("script,args", [
-    ("teardown.sh", []), ("promote-catalog.sh", ["wf"]),
+    ("teardown.sh", []),
 ])
 def test_destructive_local_scripts_refuse_another_cluster(tmp_path, script, args):
     binary = tmp_path / "kubectl"
@@ -124,3 +124,14 @@ def test_destructive_local_scripts_refuse_another_cluster(tmp_path, script, args
                             capture_output=True, text=True)
     assert result.returncode == 1 and "refusing" in result.stderr
     assert log.read_text().splitlines() == ["config current-context"]
+
+
+def test_the_local_run_profile_is_the_bundles_defaults():
+    """A request filed in the project registry names only the model: the rest is here."""
+    wf = {"spec": {"arguments": {"parameters": [{"name": n, "value": "base"} for n in lr.LOCAL_PARAMS]},
+                   "templates": []}}
+    assert {"gpu-profile", "vllm-image", "lm-eval-tasks", "eval-max-tokens", "free-gpu"} <= set(lr.LOCAL_PARAMS)
+    assert lr.LOCAL_PARAMS["gpu-profile"] == "rtx5090x1" and lr.LOCAL_PARAMS["free-gpu"] == "true"
+    base = yaml.safe_load((ROOT / "argo/model-onboarding-workflow.yaml").read_text())
+    declared = {p["name"] for p in base["spec"]["arguments"]["parameters"]}
+    assert set(lr.LOCAL_PARAMS) <= declared, set(lr.LOCAL_PARAMS) - declared

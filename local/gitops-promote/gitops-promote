@@ -16,8 +16,8 @@ catalog: points the platform's catalog model MODEL (a record in the project regi
 its /models) at the release: deployment <namespace>/SLUG, servedModel ID. The real tool
 files that change request in the registry, whose approvers decide it. Locally the
 pipeline holds no registry credentials: this only checks the release exists and writes
-the change record to FILE (the workflow's catalog-change output), and
-local/scripts/promote-catalog.sh files it from the host, as the person running it.
+the change record to FILE (the workflow's catalog-change output), which the project
+registry files once the run succeeds.
 
 "Rolled out" never means the LLMInferenceService Ready condition (with maxUnavailable 1
 it is True while 0 pods are ready, see render_llmisvc.py): every workload pod must run
@@ -118,7 +118,7 @@ def save_previous(ns: str, name: str, transaction: str):
                 "spec": o["spec"]}
         ann = prev["metadata"].get("annotations", {})
         ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
-        # submit.sh scales prod down on the single-GPU node. Preserve its real count.
+        # free-gpu (gpu_handover.py) scales prod down on the single-GPU node. Keep its real count.
         scaled_from = ann.pop("onboarding.local/scaled-down-from", None)
         if scaled_from is not None:
             prev["spec"]["replicas"] = int(scaled_from)
@@ -167,8 +167,7 @@ def main():
         change = catalog_change(ns, a.name, a.catalog, a.served_model, a.transaction)
         Path(a.out).write_text(json.dumps(change, sort_keys=True))
         print(f"catalog change: {json.dumps(change, sort_keys=True)}", flush=True)
-        print("local: open the platform PR from the host with "
-              f"local/scripts/promote-catalog.sh {a.transaction}", flush=True)
+        print("the project registry files it once the run succeeds", flush=True)
         return
     if a.rollback:
         prev = get_object(ns, "configmap", f"{a.name}-previous-release")

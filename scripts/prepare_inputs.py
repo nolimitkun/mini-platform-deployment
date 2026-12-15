@@ -61,7 +61,7 @@ def validate_inputs(params):
             raise ValueError(f"{name} must be an S3 bucket name")
     if params["tune-cache"] not in ("use", "refresh"):
         raise ValueError("tune-cache must be use or refresh")
-    for name in ("allow-pickle", "allow-remote-code", "security-eval-blocking"):
+    for name in ("allow-pickle", "allow-remote-code", "security-eval-blocking", "free-gpu"):
         if params[name] not in ("true", "false"):
             raise ValueError(f"{name} must be true or false")
     for name in ("tune-n-trials", "tune-max-concurrency", "vllm-startup-timeout",
@@ -83,6 +83,11 @@ def validate_inputs(params):
             not re.fullmatch(r"[a-z][a-z0-9-]*", k) or not isinstance(v, (str, int, float, bool))
             for k, v in fixed.items()):
         raise ValueError("serving-config must be a JSON object of vLLM flag -> value")
+    if fixed.get("trust-remote-code") not in (None, False, "false") and params["allow-remote-code"] != "true":
+        # the model's own code would run in every vLLM start: the scan blocks that unless
+        # the code was audited, and serving-config must not get around it
+        raise ValueError("serving-config sets trust-remote-code; that needs allow-remote-code=true "
+                         "(an audited exception)")
     seeds = json.loads(params["tune-seed-config"])
     if not isinstance(seeds, (dict, list)) or isinstance(seeds, list) and any(not isinstance(s, dict) for s in seeds):
         raise ValueError("tune-seed-config must be an object or list of objects")
