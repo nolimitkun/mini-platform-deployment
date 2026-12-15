@@ -67,13 +67,11 @@ def scale(ns: str, name: str, replicas: int) -> None:
 def free(ns: str, workflow: str, out=sys.stdout) -> dict[str, int]:
     scaled = read_record(ns, workflow) or {}
     for svc in services(ns):
-        name = svc["metadata"]["name"]
         replicas = svc["spec"].get("replicas", 1)
-        noted = (svc["metadata"].get("annotations") or {}).get(ANNOTATION)
-        if replicas == 0 and noted is None:
-            continue                       # already off before this run: not ours to restore
-        count = int(noted) if noted is not None else replicas
-        scaled.setdefault(name, count)
+        if replicas > 0:
+            # what serves now; a retry finds the ones it already scaled in the record. A model
+            # at 0 is not this run's to restore, even with an annotation an earlier tool left
+            scaled.setdefault(svc["metadata"]["name"], replicas)
     write_record(ns, workflow, scaled)     # before scaling: a crash leaves the record to restore from
     for name, count in scaled.items():
         kubectl("-n", ns, "annotate", KIND, name, "--overwrite", f"{ANNOTATION}={count}")

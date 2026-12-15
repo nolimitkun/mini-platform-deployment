@@ -124,9 +124,9 @@ def test_restore_skips_a_service_deleted_meanwhile(cluster):
     assert c.replicas() == {"qwen4-35b": 1} and "gemma is gone" in out.getvalue()
 
 
-def test_a_stale_annotation_keeps_the_real_count(cluster):
-    # scaled down by an earlier tool that never restored it: the annotation is the real count
-    c = cluster({"qwen4-35b": 0}, {"qwen4-35b": {ANN: "1"}})
+def test_a_model_left_at_0_stays_off_whatever_its_annotation_says(cluster):
+    # an old release scaled down by the retired submit.sh and never switched back on
+    c = cluster({"qwen4-35b": 1, "old-small": 0}, {"old-small": {ANN: "1"}})
     assert gh.free(NS, WF, io.StringIO()) == {"qwen4-35b": 1}
     gh.restore(NS, WF, "", io.StringIO())
-    assert c.replicas() == {"qwen4-35b": 1}
+    assert c.replicas() == {"qwen4-35b": 1, "old-small": 0}
