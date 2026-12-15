@@ -4,7 +4,7 @@
 
 基于 Argo Workflows，运行在 OpenShift AI / Kubernetes 上，部署走 GitOps（ArgoCD）。
 
-> 状态：本地集群的历史端到端验证见 [运行报告](local/RUN_REPORT.md)。当前安全与恢复加固已通过本地测试和结构校验，尚未重新做 GPU / 集群端到端验证；生产审批 sensor、GitOps 集成及镜像配置仍需完成，见 [落地清单](#落地清单)。
+> 状态：本地集群上，平台的 Argo CD 部署本流水线（模板锁定在一个提交），项目 registry 提交运行并决定 Gate；2026-12-15 以此方式端到端跑通（Qwen2.5-0.5B，从扫描到 prod 和目录）。早期的验证过程见 [运行报告](local/RUN_REPORT.md)。生产环境仍需完成的事项见 [落地清单](#落地清单)。
 
 ---
 
@@ -420,7 +420,7 @@ argo submit --from workflowtemplate/model-onboarding -n <namespace> \
 - [ ] RBAC：只有 sensor 的 service account 能 resume workflow
 - [ ] 实现 `gitops-promote`：`--env --name --manifest FILE --transaction WORKFLOW --wait-healthy --timeout`（把 `render_llmisvc.py` 生成的 LLMISVC 提交到该 env 集群的 GitOps 路径，等它上线；**判断上线用 pod 的 spec 哈希，不能用 LLMISVC 的 Ready**）、`--remove --if-exists`、`--rollback --transaction WORKFLOW`。每个 transaction 在首次部署前记录上一版本（或没有上一版本），重试保留该记录；部署失败和 smoke test 失败都走同一 transaction 的回滚；`--env prod --catalog MODEL --served-model ID --transaction WORKFLOW --out FILE`：在 project registry 里提变更申请，把 catalog 里 MODEL 的 `deployment`、`servedModel` 指向这个版本，变更记录写到 FILE（本地只写记录，变更由 `local/scripts/promote-catalog.sh` 在宿主机上以操作者身份提交）。gitops-cli 镜像需要 python3
 - [ ] 每个 serving 集群：KServe（LLMInferenceService）、RWX 编译缓存 PVC；平台提供 namespace、agentgateway（打开 inference extension，listener 放行 serving namespace）、Secret `model-weights-s3` 和 `model-serving-key`
-- [ ] 平台：项目 `model-onboarding`（`deployments: true`），其 key 下发到 Secret `gateway-key`；MinIO `models` bucket（versioning + object locking）和两个账号
+- [ ] 平台：项目 `model-onboarding`（`deployments: true`），其 key 下发到 Secret `gateway-key`；MinIO `models` bucket（versioning + object locking）；流水线的 MinIO 账号是项目 registry 为该项目建的（bucket 授权：`models` 只写不删，`argo-artifacts`、`model-onboarding` 读写），vLLM 的只读账号由平台提供
 - [ ] 工具集群：工作卷的读写 PV/PVC；HPRD 调优用的 kubeconfig（只授予 HPRD namespace 里 llminferenceservices 和 pods 的权限）放进 Secret `hprd-tune-kubeconfig`
 - [ ] `publish_model_page.py` 的 `publish_page` 只推送了分支，需要补上开 PR / MR 的调用
 

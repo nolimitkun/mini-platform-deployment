@@ -1,5 +1,7 @@
 # 本地端到端运行报告
 
+> 2026-10 的快照。此后 `local/infra` 移到平台的部署仓库（Argo CD 部署），Kubeflow Model Registry 已移除（模型信息在项目 registry 和 S3 模型页里）。文中这些路径和组件仅作历史记录。
+
 - 时间：2026-10-08 ~ 10-09
 - 环境：minikube `mini-platform`（docker driver，rootless，96GB），1× RTX 5090 32GB，Argo Workflows v4.1.4
 - 最终结果：**`model-onboarding-2vpf5`（Run 6）和 `model-onboarding-q82lm`（Run 8，修完第 4 节后的验证轮）都 Succeeded**。`Qwen/Qwen2.5-1.5B-Instruct@989aa79…` 跑完了全流程：Gate 1 → 调优 → HPRD → 三类评测 → 模型页 → Gate 2 → prod → smoke test → `prod` 状态 → 基线晋升。

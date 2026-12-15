@@ -72,7 +72,7 @@ done
 
 log "Tuning credentials: kubeconfig of onboarding-tuner (HPRD namespace only)"
 # The app makes the account and its token; Argo CD can't compose a kubeconfig from it.
-for i in $(seq 1 30); do
+for _ in $(seq 1 30); do
   TOKEN="$(kubectl -n model-hprd get secret onboarding-tuner-token -o jsonpath='{.data.token}' 2>/dev/null | base64 -d)"
   [[ -n "$TOKEN" ]] && break; sleep 2
 done
