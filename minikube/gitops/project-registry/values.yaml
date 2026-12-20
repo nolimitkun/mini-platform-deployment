@@ -162,6 +162,21 @@ onboarding:
   # where its publish-model-page step writes each model's page (model-pages/<slug>/
   # index.json), which the portal shows; the API reads it (minio-values.yaml registry-api)
   modelPagesBucket: model-onboarding
+  # a run's step logs, read through it (auth mode server, read-only; archived logs need
+  # its access to the template's artifact secret, model-onboarding argo-server-readonly.yaml)
+  argoServerUrl: http://argo-workflows-server.argo.svc.cluster.local:2746
+
+# Serving changes: the namespaces the registry may scale (a `serving` record each) and
+# their GPUs. A change whose releases would ask for more is refused at filing.
+serving:
+  gpus:
+    model-prod: 1
+
+# One webhook message per event (a change filed, a gate waiting, a run ended, a serving
+# change carried out). Locally: the pipeline's echo stub, its log is the message list.
+notify:
+  webhookUrl: http://notify-webhook.onboarding-infra.svc.cluster.local/
+  portalUrl: http://registry.test
 
 # First load of an empty registry (an Argo CD PostSync hook; does nothing once
 # it has records): its latest snapshot, or else files/seed.yaml on a new
