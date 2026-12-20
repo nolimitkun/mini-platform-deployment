@@ -55,6 +55,38 @@ subjects:
     namespace: {{ $.Release.Namespace }}
 ---
 {{- end }}
+{{- range $ns, $gpus := .Values.serving.gpus }}
+# Serving changes (the registry's registry/serving.py): the publisher sets the replicas of
+# the releases a serving record lists, and both containers list the releases (their GPUs)
+# and the onboarding runs' gpu-handover-* ConfigMaps (a run borrowing the GPU).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: project-registry-serving
+  namespace: {{ $ns }}
+rules:
+  - apiGroups: [serving.kserve.io]
+    resources: [llminferenceservices]
+    verbs: [list, patch]
+  - apiGroups: [""]
+    resources: [configmaps]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: project-registry-serving
+  namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: project-registry-serving
+subjects:
+  - kind: ServiceAccount
+    name: {{ $.Values.serviceAccount }}
+    namespace: {{ $.Release.Namespace }}
+---
+{{- end }}
 {{- with .Values.onboarding }}
 # Model onboarding runs (the registry's registry/onboarding.py): the publisher submits
 # Workflows from the pipeline's model-onboarding template, follows and stops them, and
@@ -214,6 +246,11 @@ spec:
             - {name: USAGE_BUCKET, value: {{ .Values.usage.bucket | quote }}}
             - {name: USAGE_REFERENCE_MODEL, value: {{ .Values.usage.referenceModel | quote }}}
             - {name: MODEL_PAGES_BUCKET, value: {{ .Values.onboarding.modelPagesBucket | quote }}}
+            # a run's steps (the workflow) and their logs (the Argo Server), in the Onboarding tab
+            - {name: ONBOARDING_NAMESPACE, value: {{ .Values.onboarding.namespace | quote }}}
+            - {name: ARGO_SERVER_URL, value: {{ .Values.onboarding.argoServerUrl | quote }}}
+            # the namespaces the Serving tab scales, and their GPUs (checked at filing)
+            - {name: SERVING_GPUS, value: {{ .Values.serving.gpus | toJson | quote }}}
             - {name: PROMETHEUS_URL, value: {{ .Values.prometheusUrl | quote }}}
           ports:
             - {name: http, containerPort: 8080}
@@ -269,6 +306,11 @@ spec:
             - {name: GATEWAY_KEYS_MOUNT, value: {{ .Values.gatewayKeys.mount | quote }}}
             {{- with .Values.onboarding }}
             - {name: ONBOARDING_NAMESPACE, value: {{ .namespace | quote }}}
+            {{- end }}
+            - {name: SERVING_GPUS, value: {{ .Values.serving.gpus | toJson | quote }}}
+            {{- with .Values.notify }}
+            - {name: NOTIFY_WEBHOOK_URL, value: {{ .webhookUrl | quote }}}
+            - {name: PORTAL_URL, value: {{ .portalUrl | quote }}}
             {{- end }}
             {{- with .Values.projectResources }}
             - {name: PROJECT_RESOURCES_MOUNT, value: {{ .mount | quote }}}

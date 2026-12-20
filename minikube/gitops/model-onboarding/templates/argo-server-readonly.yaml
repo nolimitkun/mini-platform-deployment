@@ -19,3 +19,21 @@ kind: ClusterRoleBinding
 metadata: {name: argo-workflows-server-readonly}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: argo-workflows-server-readonly}
 subjects: [{kind: ServiceAccount, name: argo-workflows-server, namespace: argo}]
+---
+# Archived step logs (archiveLogs: podGC removes a succeeded step's pod): the Argo Server
+# reads them from the artifact bucket with the template's artifact credentials. Only
+# that secret, only here; the UI shows logs, never the secret.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: argo-workflows-server-artifacts, namespace: model-onboarding}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [s3-creds]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: argo-workflows-server-artifacts, namespace: model-onboarding}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: argo-workflows-server-artifacts}
+subjects: [{kind: ServiceAccount, name: argo-workflows-server, namespace: argo}]
