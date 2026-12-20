@@ -506,3 +506,10 @@ def test_one_gpu_handover_borrows_after_the_security_gate_and_always_gives_back(
     c = TEMPLATES["gpu-handover"]["container"]
     assert "gpu_handover.py" in c["args"][0]
     assert {"WF_PROD_NAMESPACE", "RUN_NAME", "OUT_MODEL_SLUG"} <= set(env_values(c))
+
+
+def test_every_parameter_says_what_it_is():
+    """The project registry's request form shows these descriptions next to each parameter."""
+    for p in WF["spec"]["arguments"]["parameters"]:
+        assert p.get("description", "").strip(), p["name"]
+        assert "{{" not in p["description"], p["name"]          # Argo would try to substitute it
