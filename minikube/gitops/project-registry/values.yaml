@@ -1,6 +1,6 @@
 # The registry API, the publisher and the one-off import, all one image
 # (github.com/nolimitkun/project-registry). Design: nolimitkun/project-registry docs/design.md.
-image: ghcr.io/nolimitkun/project-registry:sha-8c09c9abf65e010a4f86cdbc8f7c99b0ea1c5f51
+image: ghcr.io/nolimitkun/project-registry:sha-b759e5505cb335041f27c474cdbcee28c37a1c9d
 
 # DATABASE_URL, from Vault (project-registry-db), for project-registry-postgresql.
 databaseSecret: project-registry-db

@@ -1,4 +1,4 @@
-# model-onboarding-pipeline at 137e32741796143d014e38f7d7c80a73befa8fdc, rendered by its local/render.py.
+# model-onboarding-pipeline at 7329df534cc1acbf02dbd6f6af5e2e306a9f8fa1, rendered by its local/render.py.
 # Written by scripts/pin-onboarding-pipeline.sh: don't edit by hand.
 apiVersion: v1
 data:
@@ -245,102 +245,149 @@ kind: WorkflowTemplate
 metadata:
   name: model-onboarding
   annotations:
-    onboarding.mini-platform/pipeline-commit: 137e32741796143d014e38f7d7c80a73befa8fdc
+    onboarding.mini-platform/pipeline-commit: 7329df534cc1acbf02dbd6f6af5e2e306a9f8fa1
   namespace: model-onboarding
 spec:
   activeDeadlineSeconds: 604800
   archiveLogs: true
   arguments:
     parameters:
-    - name: hf-repo
-    - name: hf-revision
-    - name: vllm-version
-    - name: vllm-image
+    - description: The Hugging Face repository to onboard, org/name.
+      name: hf-repo
+    - description: 'The repository''s commit to onboard: a full 40-character sha, never a branch such as "main".'
+      name: hf-revision
+    - description: The vLLM release tag of the runtime (e.g. v0.32.0, or nightly); it is mirrored and then used by digest.
+      name: vllm-version
+    - description: 'Repository the runtime is mirrored from, tagged vllm-version: upstream by default, or the platform''s rebuild of it with security fixes (same tag, so recipe and upstream lookups still match). Either way it is mirrored, pinned by digest and scanned; the scan gate is the same.'
+      name: vllm-image
       value: registry.internal/runtimes-patched/vllm-openai
-    - name: gpu-profile
+    - description: 'Key of gpu-pool-limits: how many tuning instances may hold HPRD GPUs at once.'
+      name: gpu-profile
       value: rtx5090x1
-    - name: free-gpu
-      value: 'true'
-    - name: parallelism
+    - description: LLMInferenceService spec.parallelism (tensor / pipeline / data / dataLocal / expert). Multi-node (pipeline > 1 or data > dataLocal) adds the worker spec (LWS).
+      name: parallelism
       value: '{"tensor": 1}'
-    - name: hprd-gateway-url
+    - description: '"true" on a node whose only GPU serves prod: after the security gate the run scales prod-namespace to 0 for tuning and HPRD, and its exit handler gives the GPU back to those models (the run''s own prod release ends at 0). scripts/gpu_handover.py'
+      name: free-gpu
+      value: 'true'
+    - description: base URL of the HPRD cluster's inference gateway
+      name: hprd-gateway-url
       value: http://agentgateway-proxy.mini-platform.svc.cluster.local
-    - name: prod-gateway-url
+    - description: Base URL of the prod cluster's inference gateway.
+      name: prod-gateway-url
       value: http://agentgateway-proxy.mini-platform.svc.cluster.local
-    - name: hprd-namespace
+    - description: Namespace the HPRD candidate and the tuning server are deployed in.
+      name: hprd-namespace
       value: model-hprd
-    - name: prod-namespace
+    - description: Namespace the prod release is deployed in.
+      name: prod-namespace
       value: model-prod
-    - name: hprd-gateway-ref
+    - description: namespace/name of the Gateway; "" = KServe default gateway
+      name: hprd-gateway-ref
       value: mini-platform/agentgateway-proxy
-    - name: prod-gateway-ref
+    - description: namespace/name of the prod Gateway the release's route attaches to; "" = KServe's default gateway.
+      name: prod-gateway-ref
       value: mini-platform/agentgateway-proxy
-    - name: catalog-name
+    - description: 'The platform''s catalog model (a project registry record) this release serves to clients, e.g. "qwen3.6-27b". Once prod is smoke-tested, promote-catalog asks for that entry to point at the release (deployment, servedModel). "" = no catalog change: the release is reachable only by its deployment path until someone adds it.'
+      name: catalog-name
       value: ''
-    - name: serving-stack
+    - description: 'Recorded in the tuning cache key: the gateway / scheduler path is part of what is measured.'
+      name: serving-stack
       value: kserve-v0.21.0
-    - name: weights-pvc-rw
+    - description: 'Work volume in THIS cluster, read-write: download, scan, and the verified copy the tools steps read tokenizer and config from.'
+      name: weights-pvc-rw
       value: model-weights-rw
-    - name: weights-bucket
+    - description: 'The weight store (S3): published weights live under s3://<bucket>/<repo>/<rev>/, write-once (object locking on the bucket).'
+      name: weights-bucket
       value: models
-    - name: weights-s3-endpoint
+    - description: S3 endpoint of the weight store as the serving clusters' vLLM pods reach it; their read-only account is Secret model-weights-s3 in the serving namespace.
+      name: weights-s3-endpoint
       value: http://minio.internal:9000
-    - name: load-format
+    - description: 'vLLM loader: the Run:ai streamer reads the safetensors from S3 in concurrent large ranges, straight into GPU memory (the only loader for object storage).'
+      name: load-format
       value: runai_streamer
-    - name: compile-cache-pvc
+    - description: RWX claim in each serving cluster, torch.compile cache
+      name: compile-cache-pvc
       value: vllm-compile-cache
-    - name: artifacts-bucket
+    - description: 'Must be the bucket of the default artifact repository: the eval steps read their baselines from it as plain `s3: {key: ...}` artifacts.'
+      name: artifacts-bucket
       value: argo-artifacts
-    - name: traffic-profile
+    - description: 'Traffic profile shared by tuning and the perf bench: chat | rag | batch (s3 traffic-profiles/<profile>/: trace.json for GuideLLM, prompts.jsonl for vllm bench).'
+      name: traffic-profile
       value: rag
-    - name: tune-n-trials
+    - description: 'Optuna trials after the reference pass (each = one vLLM start + one bench; 0 = reference pass only, keep the vLLM defaults). One start of a TB-class model takes tens of minutes: use a seed and a few trials there, not 20.'
+      name: tune-n-trials
       value: '2'
-    - name: tune-max-concurrency
+    - description: in-flight requests while tuning = expected production concurrency for the profile
+      name: tune-max-concurrency
       value: '8'
-    - name: serving-config
+    - description: 'Fixed vLLM flags of this model on this hardware: every start (reference pass, trials) and the releases get them, the search never changes them, and they are part of the tuning cache key. A JSON object of flag -> value (true = --flag, false = --no-flag), e.g. {"enforce-eager": true} where CUDA graphs do not fit, {"reasoning-parser": "qwen3"}. Search-space keys go in tune-seed-config instead.'
+      name: serving-config
       value: '{}'
-    - name: baseline-class
-    - name: tune-seed-config
+    - description: 'Size class the evaluation baselines are kept per: a candidate is compared with the last prod model of its own class, never with a much smaller or larger one (a 1.5B that cannot decode base64 or recite a book "resists" encoding and leakage probes a 27B fails by being capable). Total parameters, before quantization: xs < 4B, s 4-15B, m 15-70B, l 70-250B, xl > 250B. No default: the submitter states it, and both gates show it.'
+      name: baseline-class
+    - description: 'Configs Optuna tries first: a JSON object or list of objects with search-space keys (a previous prod best_config.json works as is; other keys are ignored).'
+      name: tune-seed-config
       value: '{}'
-    - name: tune-cache
+    - description: 'Tuning + reference eval are cached in S3 under a hash of everything they depend on (weights, runtime digest, GPU profile, traffic profile, SLO, budget, seed, scripts, lm-eval tasks/image): a re-run of the same inputs skips the GPU step. "refresh" ignores an existing entry and re-runs.'
+      name: tune-cache
       value: use
-    - name: vllm-startup-timeout
+    - description: 'Max time for ONE vLLM start (weights load + torch.compile + CUDA graphs), used by tuning and by the deployments'' startup probes. TB-class MoE: hours, not 30m.'
+      name: vllm-startup-timeout
       value: '1800'
-    - name: deploy-timeout
+    - description: Max time for a GitOps rollout to become Healthy (one start).
+      name: deploy-timeout
       value: 45m
-    - name: slo-ttft-p99-ms
+    - description: 'SLO: p99 time to first token in milliseconds, for tuning and the perf bench.'
+      name: slo-ttft-p99-ms
       value: '60000'
-    - name: slo-itl-p99-ms
+    - description: 'SLO: p99 inter-token latency in milliseconds, for tuning and the perf bench.'
+      name: slo-itl-p99-ms
       value: '1000'
-    - name: domain-set-version
+    - description: eval-sets/domain/<version>.jsonl, immutable once published
+      name: domain-set-version
       value: v1
-    - name: judge-version
+    - description: Version of the judge model and its serving; bump whenever either changes. Domain baselines are only compared on the same judge.
+      name: judge-version
       value: qwen2.5-7b-instruct-q4km-llamacpp
-    - name: license-allowlist
+    - description: Licences the static scan accepts (comma-separated Hugging Face licence ids); anything else fails the scan.
+      name: license-allowlist
       value: apache-2.0,mit
-    - name: allow-pickle
+    - description: '"true" only after a reviewed exception'
+      name: allow-pickle
       value: 'false'
-    - name: allow-remote-code
+    - description: '"true" only after the custom code was audited'
+      name: allow-remote-code
       value: 'false'
-    - name: security-eval-blocking
+    - description: '"false": eval-security (garak) only reports. Its verdict and findings still go to the model page and the gates, but a fail does not stop the run. "true": a fail stops the run before Gate 2, as before.'
+      name: security-eval-blocking
       value: 'false'
-    - name: lm-eval-tasks
+    - description: lm-eval tasks of eval-intelligence (comma-separated); part of the tuning cache key and of what a baseline must match.
+      name: lm-eval-tasks
       value: ifeval,minerva_math500
-    - name: eval-thinking
+    - description: 'Thinking on every evaluation call (lm-eval, the domain eval, the reference pass): "" = the server''s default (the serving config''s default-chat-template-kwargs), "on" / "off" = chat_template_kwargs enable_thinking. Part of what a baseline must match.'
+      name: eval-thinking
       value: ''
-    - name: eval-max-tokens
+    - description: 'Generation budget of every evaluation call: "" = each task''s own budget (lm-eval max_gen_toks, 1024 for the domain eval); a number replaces all of them. Required with thinking on (the reasoning counts against it, a cut answer scores 0): take it from the model''s recipe, within its max-model-len.'
+      name: eval-max-tokens
       value: '4096'
-    - name: reference-device
+    - description: 'vLLM references (recipes.vllm.ai, ci.vllm.ai), informational and never blocking: device tag used to look the model up; "auto" = the gpu-profile prefix (h200x8 -> h200; punctuation ignored, rtx5090 = rtx_5090).'
+      name: reference-device
       value: auto
-    - name: upstream-precision
+    - description: Upstream CI precision; "auto" = from the checkpoint's config.json.
+      name: upstream-precision
       value: auto
-    - name: upstream-window-days
+    - description: only upstream runs this recent
+      name: upstream-window-days
       value: '365'
-    - name: upstream-max-points
+    - description: perf points measured (most recently run upstream shapes)
+      name: upstream-max-points
       value: '4'
-    - name: upstream-perf-warn-ratio
+    - description: warn when throughput or decode speed < ratio x upstream
+      name: upstream-perf-warn-ratio
       value: '0.8'
-    - name: upstream-lm-eval-args
+    - description: 'Extra lm-eval model_args for the gsm8k comparison. Reasoning models: copy max_gen_toks / max_length from the model''s upstream recipe (github.com/vllm-project/perf-eval workloads/), or they are cut short.'
+      name: upstream-lm-eval-args
       value: num_concurrent=64,max_retries=3,tokenized_requests=False
   entrypoint: main
   onExit: exit-handler
