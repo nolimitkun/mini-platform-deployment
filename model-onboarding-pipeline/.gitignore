@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+out/
+
+# local run (local/): generated or secret, never committed
+# - local/build: local CA private keys, rendered manifests, logs, saved Argo CD sync policies
+local/build/
+# - copied into the image build contexts by setup.sh
+local/images/*/ca.crt
+local/images/gitops-cli/gitops-promote
+local/images/gitops-cli/render_llmisvc.py

@@ -1,0 +1,9 @@
+# Runtime dependencies of the pipeline scripts (installed in the tool images).
+# The benchmark client's additions are pinned separately in
+# scripts/tuning-requirements.txt and included in the tuning cache key.
+boto3==1.43.110      # conditional, checksum-verified evidence publication
+modelscan==0.8.8     # scan_model.py (CLI)
+
+# Local tests
+pytest==9.1.1
+pyyaml==6.0.3

@@ -1,0 +1,12 @@
+# WorkflowTemplate is a CRD: teach Kustomize where its ConfigMap references live.
+nameReference:
+  - kind: ConfigMap
+    version: v1
+    fieldSpecs:
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/volumes/configMap/name}
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/templates/volumes/configMap/name}
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/templates/container/env/valueFrom/configMapKeyRef/name}
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/templates/script/env/valueFrom/configMapKeyRef/name}
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/templates/sidecars/env/valueFrom/configMapKeyRef/name}
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/templates/initContainers/env/valueFrom/configMapKeyRef/name}
+      - {kind: WorkflowTemplate, group: argoproj.io, path: spec/templates/synchronization/semaphores/configMapKeyRef/name}

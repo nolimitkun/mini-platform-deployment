@@ -1,0 +1,78 @@
+# kubectl apply -k . -n <workflows-namespace>
+#
+# Deploys the WorkflowTemplate, the NetworkPolicies and every ConfigMap the
+# workflow references. Scripts are packaged from scripts/ so the cluster always
+# runs the reviewed version from Git.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - argo/model-onboarding-workflow.yaml
+  - k8s/networkpolicy.yaml
+
+configurations:
+  - k8s/kustomizeconfig.yaml
+
+generatorOptions:
+  # Kustomize rewrites WorkflowTemplate references to the content-hashed names.
+  # Old, immutable script bundles stay available to workflows already submitted.
+  labels:
+    app.kubernetes.io/part-of: model-onboarding
+
+configMapGenerator:
+  # --- pipeline scripts ---
+  - name: model-scan-script
+    options: {immutable: true, labels: {onboarding/config-name: model-scan-script}}
+    files: [scripts/scan_model.py]
+  - name: publish-weights-script
+    options: {immutable: true, labels: {onboarding/config-name: publish-weights-script}}
+    files: [scripts/publish_weights.py]
+  - name: tune-vllm-script            # the tuner imports the renderer
+    options: {immutable: true, labels: {onboarding/config-name: tune-vllm-script}}
+    files: [scripts/tune_vllm.py, scripts/render_llmisvc.py, scripts/tuning-requirements.txt]
+  - name: render-llmisvc-script       # gitops-deploy
+    options: {immutable: true, labels: {onboarding/config-name: render-llmisvc-script}}
+    files: [scripts/render_llmisvc.py]
+  - name: serving-probe-script        # probe-serving
+    options: {immutable: true, labels: {onboarding/config-name: serving-probe-script}}
+    files: [scripts/serving_probe.py]
+  - name: upstream-reference-script  # recipe-reference, upstream-reference, eval-upstream, bench-upstream
+    options: {immutable: true, labels: {onboarding/config-name: upstream-reference-script}}
+    files: [scripts/upstream_reference.py, scripts/recipe_reference.py, scripts/tuning-requirements.txt]
+  - name: eval-scripts
+    options: {immutable: true, labels: {onboarding/config-name: eval-scripts}}
+    files: [scripts/lm_eval_scores.py, scripts/evaluation_gates.py]
+  - name: publish-model-page-script  # imports recipe_reference (recipe vs deployed diff)
+    options: {immutable: true, labels: {onboarding/config-name: publish-model-page-script}}
+    files: [scripts/publish_model_page.py, scripts/recipe_reference.py]
+  - name: workflow-inputs-script
+    options: {immutable: true, labels: {onboarding/config-name: workflow-inputs-script}}
+    files: [scripts/prepare_inputs.py, scripts/render_llmisvc.py]
+  - name: tune-cache-script
+    options: {immutable: true, labels: {onboarding/config-name: tune-cache-script}}
+    files: [scripts/tune_cache.py]
+  - name: gpu-handover-script        # free-gpu, restore-gpu
+    options: {immutable: true, labels: {onboarding/config-name: gpu-handover-script}}
+    files: [scripts/gpu_handover.py]
+
+  # --- GPU semaphore: max concurrent GPU pods (tune, which also runs the reference eval) per profile,
+  #     across all onboardings. Keys must match the gpu-profile parameter. ---
+  - name: gpu-pool-limits
+    options: {disableNameSuffixHash: true, labels: {onboarding/config-name: gpu-pool-limits}}
+    literals:
+      - h100x1=2
+      - h100x2=1
+      - l40sx1=2
+
+  # --- internal mirrors (pods other than download/sync-runtime have no internet) ---
+  # Everything a step without internet (no egress=internet label) still fetches at run
+  # time must come from here: with NetworkPolicy enforced, a public URL simply fails.
+  - name: internal-mirrors
+    options: {disableNameSuffixHash: true, labels: {onboarding/config-name: internal-mirrors}}
+    literals:
+      - pypi=https://nexus.internal/repository/pypi-proxy/simple
+      - hf=https://hf-mirror.internal                          # lm-eval task datasets (HF_ENDPOINT)
+      - trivy-db=registry.internal/mirrors/trivy-db:2          # trivy vulnerability DB (OCI)
+      - trivy-java-db=registry.internal/mirrors/trivy-java-db:1
+      - vllm-ci=https://ci.vllm.ai                             # upstream reference (vLLM CI results API)
+      - vllm-recipes=https://recipes.vllm.ai                   # vLLM recipes JSON API
