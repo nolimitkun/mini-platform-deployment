@@ -30,6 +30,8 @@ PY="$PIPELINE/.venv/bin/python"
 COMMIT="$(git -C "$ROOT" rev-parse --verify "${1:-origin/main}^{commit}")"
 git -C "$ROOT" merge-base --is-ancestor "$COMMIT" origin/main \
   || { echo "$COMMIT is not on origin/main: merge the pipeline change first, then pin it (git fetch if it just merged)" >&2; exit 1; }
+git -C "$ROOT" cat-file -e "$COMMIT:model-onboarding-pipeline/local/render.py" 2>/dev/null \
+  || { echo "$COMMIT has no model-onboarding-pipeline/: it predates the pipeline's move into this repo" >&2; exit 1; }
 LOCK="$PIPELINE/local/build/tool-images.json"
 [[ -f "$LOCK" ]] || { echo "no $LOCK: run model-onboarding-pipeline/local/scripts/setup.sh (it builds and pins the tool images)" >&2; exit 1; }
 
