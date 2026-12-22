@@ -6,7 +6,7 @@
 
 > 状态：本地集群上，平台的 Argo CD 部署本流水线（模板锁定在一个提交），项目 registry 提交运行并决定 Gate；2026-12-15 以此方式端到端跑通（Qwen2.5-0.5B，从扫描到 prod 和目录）。早期的验证过程见 [运行报告](local/RUN_REPORT.md)。生产环境仍需完成的事项见 [落地清单](#落地清单)。
 
-> 位置：本目录原是独立仓库 `model-onboarding-pipeline`，2026-12 连同提交历史并入 `mini-platform-deployment`；模板的 pipeline commit 指的是本仓库的提交（并入前的提交也在本仓库历史里）。
+> 位置：本目录原是独立仓库 `model-onboarding-pipeline`，2026-12 并入 `mini-platform-deployment`（压缩成一个提交；之前的历史留在已归档的原仓库）。模板的 pipeline commit 注解写成 `<owner>/<repo>@<sha>`，指本仓库的提交；并入前固定的模板只写 sha，指原仓库的提交。
 
 ---
 

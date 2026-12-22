@@ -118,7 +118,7 @@ Every browser-facing service authenticates against Keycloak — see
 | `scripts/validate-gitops.sh` | Lints/renders the GitOps charts (and the gateway policy's `gateway-models` chart with this repo's values), shellchecks the scripts, checks this repo's wiring against the policy, and runs `promtool`; run in CI too |
 | `scripts/policy-checkout.sh` | Fetches the gateway policy ([project-registry's policy/](https://github.com/nolimitkun/project-registry/tree/main/policy)) at the head of `main` |
 | `scripts/check-policy-wiring.py` | Checks the gateway's MCP targets and the semantic router's decisions against the catalog settings in the project registry's seed |
-| `model-onboarding-pipeline/` | The model onboarding pipeline's source: Argo template, step scripts, tests and local tooling (was its own repo until 2026-12; history kept) |
+| `model-onboarding-pipeline/` | The model onboarding pipeline's source: Argo template, step scripts, tests and local tooling (its own repo, `model-onboarding-pipeline`, until 2026-12; that repo, archived, keeps the earlier history) |
 | `scripts/pin-onboarding-pipeline.sh` | Renders the pipeline at a commit of `main` into `minikube/gitops/model-onboarding/files/pipeline.yaml` |
 | `tools/` | Optional utility workloads (e.g. network diagnostics) |
 
