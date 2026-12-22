@@ -356,7 +356,7 @@ applications:
     releaseName: argo-workflows
     namespace: argo
     wave: "0"
-  # The model onboarding pipeline (github.com/nolimitkun/model-onboarding-pipeline):
+  # The model onboarding pipeline (model-onboarding-pipeline/ in this repo):
   # its WorkflowTemplate pinned at a commit (scripts/pin-onboarding-pipeline.sh),
   # RBAC, volumes, and the onboarding-infra stand-ins. After model-serving (its
   # namespaces and credentials) and Argo Workflows (its CRDs). The project

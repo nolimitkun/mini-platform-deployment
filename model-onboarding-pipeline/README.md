@@ -6,6 +6,8 @@
 
 > 状态：本地集群上，平台的 Argo CD 部署本流水线（模板锁定在一个提交），项目 registry 提交运行并决定 Gate；2026-12-15 以此方式端到端跑通（Qwen2.5-0.5B，从扫描到 prod 和目录）。早期的验证过程见 [运行报告](local/RUN_REPORT.md)。生产环境仍需完成的事项见 [落地清单](#落地清单)。
 
+> 位置：本目录原是独立仓库 `model-onboarding-pipeline`，2026-12 连同提交历史并入 `mini-platform-deployment`；模板的 pipeline commit 指的是本仓库的提交（并入前的提交也在本仓库历史里）。
+
 ---
 
 ## 目录
@@ -135,7 +137,7 @@ flowchart TD
 
 - **两步实现**：先 `suspend`（不设超时）等待，再执行 `gate-check`。审批 sensor 写入 ConfigMap `approval-<workflow>-<gate>`（包含决定、审批人、意见、时间），只有决定为 `approved` 时才放行。
 - 直接 `argo resume` 不会通过 Gate；总等待时长由 workflow 级的 7 天 deadline 兜底，超时就是失败，**超时永远不会变成批准**。
-- **谁能审批**（本地已实现，见 mini-platform-deployment 的 `minikube/gitops/model-onboarding` chart：`approval-rbac.yaml`、`argo-server-readonly.yaml`）：
+- **谁能审批**（本地已实现，见本仓库的 `minikube/gitops/model-onboarding` chart：`approval-rbac.yaml`、`argo-server-readonly.yaml`）：
   - 只有 sensor 的 SA 有 workflow 的 update 权限（resume）；Argo Server 的角色只读，UI 上无法 resume。
   - `approval-*` ConfigMap 由 ValidatingAdmissionPolicy 保护，只有 sensor 的 SA 能创建、修改，集群管理员直接 `kubectl create` 也会被拒，伪造的审批记录过不了 gate-check。
 - **在 project registry 里审批**（平台上已实现）：通过 registry 提交的运行，gate 在 registry 里决定（门户 Onboarding 页，或 `POST /onboarding/<id>/gates/<gate>`）：安全 gate 由安全团队、上线 gate 由平台团队审批，提交人不能审批自己的运行。registry 以 sensor 的 SA（`onboarding-approver`，模拟身份）写入同一个 `approval-*` ConfigMap 并 resume，gate-check 和准入策略都不变。这是唯一的审批途径，没有绕过 registry 的脚本。
@@ -323,7 +325,7 @@ s3://<bucket>/model-pages/<slug>/
 │                                    # manifests（test_manifests.py）和本地渲染（test_local_render.py）校验
 ├── local/                           # 单卡 minikube 上的本地运行，见 local/README.md
 │   ├── render.py                    # 基础模板 -> local/build/，加本地差异（预算、SLO 等）和 pipeline commit 注解；
-│   │                                # 平台（mini-platform-deployment 的 model-onboarding app）按 commit 固定这份渲染结果
+│   │                                # 平台的 model-onboarding app 按 commit 固定这份渲染结果（仓库根目录的 scripts/pin-onboarding-pipeline.sh）
 │   ├── images/  runtimes/           # 工具镜像与 vLLM 运行时的构建
 │   ├── gitops-promote/              # 用 kubectl 代替 Git + ArgoCD 部署
 │   ├── registry_client.py           # 向项目 registry 提交 onboarding 申请（submit.sh 用）

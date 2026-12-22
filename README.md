@@ -118,6 +118,8 @@ Every browser-facing service authenticates against Keycloak — see
 | `scripts/validate-gitops.sh` | Lints/renders the GitOps charts (and the gateway policy's `gateway-models` chart with this repo's values), shellchecks the scripts, checks this repo's wiring against the policy, and runs `promtool`; run in CI too |
 | `scripts/policy-checkout.sh` | Fetches the gateway policy ([project-registry's policy/](https://github.com/nolimitkun/project-registry/tree/main/policy)) at the head of `main` |
 | `scripts/check-policy-wiring.py` | Checks the gateway's MCP targets and the semantic router's decisions against the catalog settings in the project registry's seed |
+| `model-onboarding-pipeline/` | The model onboarding pipeline's source: Argo template, step scripts, tests and local tooling (was its own repo until 2026-12; history kept) |
+| `scripts/pin-onboarding-pipeline.sh` | Renders the pipeline at a commit of `main` into `minikube/gitops/model-onboarding/files/pipeline.yaml` |
 | `tools/` | Optional utility workloads (e.g. network diagnostics) |
 
 The vendored charts (`charts/`) live in the separate
@@ -585,10 +587,12 @@ decision as the pipeline's approval sensor, `onboarding-approver`
 The pipeline itself is deployed from here too. `mini-platform-argo-workflows` runs
 its engine, and `mini-platform-model-onboarding` its WorkflowTemplate, RBAC, volumes
 and the `onboarding-infra` stand-ins (image registry `registry.internal`, judge
-model, docs repo, notification webhook). The template is the pipeline's
-`local/render.py` output at one commit, pinned in
-`minikube/gitops/model-onboarding/files/pipeline.yaml`: change it with
-`scripts/pin-onboarding-pipeline.sh <commit>` and a PR, never by hand. The registry
+model, docs repo, notification webhook). The pipeline's source is `model-onboarding-pipeline/` (its scripts, template, tests
+and local tooling; its own CI workflow). The deployed template is its
+`local/render.py` output at one commit of `main`, pinned in
+`minikube/gitops/model-onboarding/files/pipeline.yaml`: change the pipeline in one
+PR, then pin the merged commit with `scripts/pin-onboarding-pipeline.sh [<commit>]`
+(default `origin/main`) in the next, never by hand. The registry
 shows the pinned commit in its Onboarding tab and records it on each run. The
 pipeline's `local/scripts/setup.sh` still does what Argo CD can't: the local CA
 (cert-manager issues `registry.internal` from it), the node's trust in the registry,
@@ -1189,6 +1193,13 @@ also:
 
 `kubeconform`, `shellcheck` and `promtool` are used if installed and
 skipped otherwise; CI installs them all.
+
+The pipeline in `model-onboarding-pipeline/` has its own checks
+(`.github/workflows/model-onboarding-pipeline.yml`, run when it changes):
+
+```bash
+cd model-onboarding-pipeline && python -m pytest -q
+```
 
 Policy changes are made in [the project registry's policy/](https://github.com/nolimitkun/project-registry/tree/main/policy),
 whose `policy/scripts/policy-replay.py` replays recent gateway decisions against a

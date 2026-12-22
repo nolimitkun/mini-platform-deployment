@@ -42,7 +42,7 @@ OUT = Path(__file__).resolve().parent / "build" / "onboarding.yaml"
 IMAGE_LOCK = OUT.parent / "tool-images.json"
 CONFIG_NAME_LABEL = "onboarding/config-name"
 # The pipeline commit the template was rendered from. The project registry shows it and
-# records it on each run (mini-platform-deployment pins the rendered template by it).
+# records it on each run (scripts/pin-onboarding-pipeline.sh pins the rendered template by it).
 COMMIT_ANNOTATION = "onboarding.mini-platform/pipeline-commit"
 
 # One light probe per family, so every garak category still gets an ASR.
@@ -187,12 +187,12 @@ def patch_workflow(wf: dict, images=None) -> dict:
 
 
 def pipeline_commit() -> str:
-    """PIPELINE_COMMIT, or this checkout's HEAD (-dirty if it has uncommitted changes)."""
+    """PIPELINE_COMMIT, or this checkout's HEAD (-dirty if the pipeline has uncommitted changes)."""
     if os.environ.get("PIPELINE_COMMIT"):
         return os.environ["PIPELINE_COMMIT"]
     git = ["git", "-C", str(ROOT)]
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
-    dirty = subprocess.run([*git, "diff", "--quiet", "HEAD"]).returncode != 0
+    dirty = subprocess.run([*git, "diff", "--quiet", "HEAD", "--", "."]).returncode != 0
     return head + ("-dirty" if dirty else "")
 
 

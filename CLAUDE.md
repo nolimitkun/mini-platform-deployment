@@ -149,8 +149,8 @@ removed. **agentregistry** is the catalog of MCP servers and agents; the project
 applies both from its records (the catalog settings' `mcpServers`, and the agents).
 
 Self-hosted models are KServe `LLMInferenceService`s in `model-hprd` /
-`model-prod`, created by the model onboarding pipeline (separate repo,
-`model-onboarding-pipeline`); this repo's `model-serving` app owns their
+`model-prod`, created by the model onboarding pipeline (its source is
+`model-onboarding-pipeline/` in this repo, with its own tests and CI workflow); this repo's `model-serving` app owns their
 namespaces, Vault-fed credentials and the gateway policy that sends the vLLM key.
 The pipeline is deployed from here: `argo-workflows` (its engine) and
 `model-onboarding` (its template pinned at a pipeline commit in

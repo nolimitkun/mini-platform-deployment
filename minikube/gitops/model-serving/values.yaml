@@ -1,5 +1,5 @@
 # Self-hosted models are served by KServe LLMInferenceServices, which the model
-# onboarding pipeline (github.com/nolimitkun/model-onboarding-pipeline) deploys:
+# onboarding pipeline (model-onboarding-pipeline/ in this repo) deploys:
 # its candidates and tuning trials in the HPRD namespace, releases in prod.
 # Weights are read from MinIO (bucket models, minio-values.yaml), streamed by
 # vLLM straight from S3. Clients reach a release through the gateway by its

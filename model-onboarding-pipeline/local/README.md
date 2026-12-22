@@ -3,10 +3,10 @@
 Everything needed to run the pipeline end to end on a single-node minikube,
 kept out of the base so the base stays the "real" pipeline.
 
-The platform's GitOps deploys the pipeline (mini-platform-deployment):
+The platform's GitOps in this repo (mini-platform-deployment) deploys the pipeline:
 - app `argo-workflows`: the workflow engine;
 - app `model-onboarding`: the template rendered by `render.py` and pinned at a commit of this
-  repo (`scripts/pin-onboarding-pipeline.sh <commit>` there), the pipeline's RBAC and volumes, and
+  repo (`scripts/pin-onboarding-pipeline.sh <commit>` at the repo root), the pipeline's RBAC and volumes, and
   the stand-ins below in namespace `onboarding-infra`.
 
 `scripts/setup.sh` does what Argo CD can't: the local CA (cert-manager issues

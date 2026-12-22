@@ -131,7 +131,7 @@ namespaces, the semantic router's decisions).
 ### Self-hosted models (KServe)
 
 Models on the local GPU are served by KServe `LLMInferenceService`s that the
-model onboarding pipeline (`model-onboarding-pipeline`) creates. The platform's
+model onboarding pipeline (`model-onboarding-pipeline/`) creates. The platform's
 `model-serving` app (`minikube/gitops/model-serving`) owns what they run in:
 
 - the namespaces `model-onboarding` (the pipeline) and `model-hprd` /

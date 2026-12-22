@@ -174,5 +174,5 @@ for f in root.rglob("*"):
 PYEOF
 kill $PF 2>/dev/null || true
 
-echo "setup complete. Pin this commit's template in mini-platform-deployment:"
+echo "setup complete. Once this commit is on main, pin its template (from the repo root):"
 echo "  scripts/pin-onboarding-pipeline.sh $(git -C "$ROOT" rev-parse HEAD)"
