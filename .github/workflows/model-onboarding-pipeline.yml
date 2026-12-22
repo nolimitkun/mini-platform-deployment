@@ -1,0 +1,43 @@
+name: model-onboarding-pipeline
+
+# The model onboarding pipeline (model-onboarding-pipeline/): its unit tests, its
+# kustomize render, and its local scripts' shell syntax. Runs only when the pipeline or
+# this workflow changes; the deployed copy (minikube/gitops/model-onboarding) is
+# validated by validate.yaml.
+on:
+  push:
+    branches: [main]
+    paths: ['model-onboarding-pipeline/**', '.github/workflows/model-onboarding-pipeline.yml']
+  pull_request:
+    paths: ['model-onboarding-pipeline/**', '.github/workflows/model-onboarding-pipeline.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: model-onboarding-pipeline
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: model-onboarding-pipeline/requirements.txt
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.4
+      - run: python -m pip install -r requirements.txt
+      - run: python -m pytest -q
+      - name: Render deployment manifests
+        run: kubectl kustomize . > /tmp/onboarding.yaml
+      - name: Check shell syntax and whitespace
+        run: |
+          for script in local/scripts/*.sh; do
+            bash -n "$script"
+          done
+          git diff --check

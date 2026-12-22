@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""
+gitops-promote — LOCAL stand-in for the GitOps promotion CLI the workflow calls.
+
+The real tool commits the rendered LLMInferenceService to the env's GitOps path (its
+own cluster), opens a PR and waits for Argo CD to report it rolled out. Locally the
+"clusters" are namespaces of one minikube, so the manifest is applied with kubectl.
+
+Contract (from argo/model-onboarding-workflow.yaml):
+  deploy    --env E --name SLUG --transaction WORKFLOW --manifest FILE --wait-healthy --timeout 45m
+  remove    --env E --name SLUG --remove --if-exists [--wait-healthy --timeout]
+  rollback  --env E --name SLUG --transaction WORKFLOW --rollback [--wait-healthy --timeout]
+  catalog   --env prod --name SLUG --transaction WORKFLOW --catalog MODEL --served-model ID --out FILE
+
+catalog: points the platform's catalog model MODEL (a record in the project registry,
+its /models) at the release: deployment <namespace>/SLUG, servedModel ID. The real tool
+files that change request in the registry, whose approvers decide it. Locally the
+pipeline holds no registry credentials: this only checks the release exists and writes
+the change record to FILE (the workflow's catalog-change output), which the project
+registry files once the run succeeds.
+
+"Rolled out" never means the LLMInferenceService Ready condition (with maxUnavailable 1
+it is True while 0 pods are ready, see render_llmisvc.py): every workload pod must run
+the manifest's spec hash and be Ready.
+
+Rollback: the previous release's manifest is saved once per transaction in ConfigMap
+<name>-previous-release. Retries keep that snapshot. An explicit no-previous-release
+record permits removal; missing snapshots or mismatched transactions do not.
+
+Single-GPU node (LOCAL_SINGLE_GPU=1): deploying prod first removes the HPRD candidate
+and the tuning trial of the same model, since they cannot hold the one GPU together.
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import render_llmisvc as rl  # noqa: E402  (copied next to this file in the image)
+
+KIND = "llminferenceservice"
+
+
+def kubectl(*args, input=None, check=True, capture=False):
+    print("+ kubectl", " ".join(args), flush=True)
+    return subprocess.run(["kubectl", *args], input=input, text=True, check=check,
+                          capture_output=capture)
+
+
+def seconds(t: str) -> int:
+    unit = {"s": 1, "m": 60, "h": 3600}
+    return int(t[:-1]) * unit[t[-1]] if t[-1] in unit else int(t)
+
+
+def get_object(ns: str, kind: str, name: str):
+    # --ignore-not-found returns empty output only for NotFound. Authorization,
+    # connection and other API errors still raise, before any destructive action.
+    result = kubectl("-n", ns, "get", kind, name, "--ignore-not-found", "-o", "json", capture=True)
+    return json.loads(result.stdout) if result.stdout.strip() else None
+
+
+def exists(ns: str, name: str) -> bool:
+    return get_object(ns, KIND, name) is not None
+
+
+def wait_rolled_out(ns: str, obj: dict, timeout: int):
+    name, want = obj["metadata"]["name"], rl.spec_hash(obj)
+    replicas = obj["spec"].get("replicas", 1)
+    deadline = time.time() + timeout
+    state = "pending"
+    while time.time() < deadline:
+        pods = json.loads(kubectl("-n", ns, "get", "pods", "-o", "json", "-l", rl.pod_selector(name),
+                                  capture=True).stdout)["items"]
+        state = rl.rollout_state(pods, want, replicas)
+        if state == "failed":
+            kubectl("-n", ns, "logs", "--tail=50", "-c", "main", "-l", rl.pod_selector(name), check=False)
+            sys.exit(f"{ns}/{name}: new pods failing (see logs above)")
+        if state == "ready":
+            print(f"{ns}/{name} rolled out (spec {want})", flush=True)
+            return
+        time.sleep(10)
+    sys.exit(f"{ns}/{name}: not rolled out after {timeout}s (last state: {state})")
+
+
+def remove(ns: str, name: str, timeout: int):
+    kubectl("-n", ns, "delete", KIND, name, "--ignore-not-found", "--wait=true", f"--timeout={timeout}s")
+    # the GPU is free once the pods are gone, not when the object is
+    kubectl("-n", ns, "wait", "--for=delete", "pod", "-l", rl.pod_selector(name),
+            f"--timeout={timeout}s", check=False)
+
+
+def snapshot_data(cm: dict, transaction: str) -> dict:
+    data = cm.get("data", {})
+    if data.get("transaction") != transaction:
+        sys.exit("rollback snapshot belongs to a different promotion transaction")
+    if data.get("previous-present") not in ("true", "false"):
+        sys.exit("rollback snapshot has no valid previous-release marker")
+    if data["previous-present"] == "true" and not data.get("manifest"):
+        sys.exit("rollback snapshot is missing its previous-release manifest")
+    return data
+
+
+def save_previous(ns: str, name: str, transaction: str):
+    existing = get_object(ns, "configmap", f"{name}-previous-release")
+    if existing and existing.get("data", {}).get("transaction") == transaction:
+        snapshot_data(existing, transaction)
+        print(f"keeping previous release snapshot for transaction {transaction}", flush=True)
+        return
+    o = get_object(ns, KIND, name)
+    data = {"transaction": transaction, "previous-present": "false"}
+    if o is not None:
+        prev = {"apiVersion": o["apiVersion"], "kind": o["kind"],
+                "metadata": {k: o["metadata"][k] for k in ("name", "namespace", "labels", "annotations")
+                             if k in o["metadata"]},
+                "spec": o["spec"]}
+        ann = prev["metadata"].get("annotations", {})
+        ann.pop("kubectl.kubernetes.io/last-applied-configuration", None)
+        # free-gpu (gpu_handover.py) scales prod down on the single-GPU node. Keep its real count.
+        scaled_from = ann.pop("onboarding.local/scaled-down-from", None)
+        if scaled_from is not None:
+            prev["spec"]["replicas"] = int(scaled_from)
+        data.update({"previous-present": "true", "manifest": json.dumps(prev)})
+    cm = {"apiVersion": "v1", "kind": "ConfigMap",
+          "metadata": {"name": f"{name}-previous-release", "namespace": ns},
+          "data": data}
+    kubectl("apply", "-f", "-", input=json.dumps(cm))
+
+
+def catalog_change(ns: str, name: str, model: str, served: str, transaction: str) -> dict:
+    if get_object(ns, KIND, name) is None:
+        sys.exit(f"{ns}/{name} does not exist: refusing to point catalog model {model} at it")
+    return {"catalog": model, "deployment": f"{ns}/{name}", "servedModel": served,
+            "transaction": transaction}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--env", required=True, choices=["hprd", "prod"])
+    p.add_argument("--name", required=True)
+    p.add_argument("--transaction", help="workflow name; identifies one retryable promotion")
+    p.add_argument("--manifest")
+    p.add_argument("--remove", action="store_true")
+    p.add_argument("--if-exists", action="store_true")
+    p.add_argument("--rollback", action="store_true")
+    p.add_argument("--catalog", help="catalog model name to point at this release")
+    p.add_argument("--served-model", help="the name vLLM serves (with --catalog)")
+    p.add_argument("--out", help="where to write the catalog change record (with --catalog)")
+    p.add_argument("--wait-healthy", action="store_true")
+    p.add_argument("--timeout", default="45m")
+    a = p.parse_args()
+    ns, timeout = f"model-{a.env}", seconds(a.timeout)
+
+    if a.remove:
+        if not exists(ns, a.name) and not a.if_exists:
+            sys.exit(f"{ns}/{a.name} does not exist")
+        remove(ns, a.name, timeout)
+        return
+
+    if not a.transaction:
+        p.error("--transaction is required to deploy, roll back or change the catalog")
+    if a.catalog:
+        if a.env != "prod" or not a.served_model or not a.out:
+            p.error("--catalog needs --env prod, --served-model and --out")
+        change = catalog_change(ns, a.name, a.catalog, a.served_model, a.transaction)
+        Path(a.out).write_text(json.dumps(change, sort_keys=True))
+        print(f"catalog change: {json.dumps(change, sort_keys=True)}", flush=True)
+        print("the project registry files it once the run succeeds", flush=True)
+        return
+    if a.rollback:
+        prev = get_object(ns, "configmap", f"{a.name}-previous-release")
+        if prev is None:
+            sys.exit(f"no rollback snapshot for {ns}/{a.name}: refusing to change the release")
+        data = snapshot_data(prev, a.transaction)
+        if data["previous-present"] == "false":
+            print(f"transaction {a.transaction} had no previous release of {ns}/{a.name}: removing it", flush=True)
+            remove(ns, a.name, timeout)
+            return
+        obj = json.loads(data["manifest"])
+    else:
+        if not a.manifest:
+            sys.exit("--manifest is required to deploy")
+        obj = json.loads(Path(a.manifest).read_text())
+        md = obj["metadata"]
+        if obj.get("kind") != "LLMInferenceService" or md["name"] != a.name or md["namespace"] != ns:
+            sys.exit(f"manifest is {obj.get('kind')} {md.get('namespace')}/{md.get('name')}, "
+                     f"expected LLMInferenceService {ns}/{a.name}")
+        image = obj["spec"]["template"]["containers"][0]["image"]
+        if "@sha256:" not in image:
+            sys.exit(f"refusing to deploy an image not pinned by digest: {image}")
+        save_previous(ns, a.name, a.transaction)
+        if a.env == "prod" and os.environ.get("LOCAL_SINGLE_GPU") == "1":
+            print("single-GPU node: removing the HPRD candidate before deploying prod", flush=True)
+            remove("model-hprd", a.name, timeout)
+            remove("model-hprd", f"{a.name}-tune", timeout)
+
+    kubectl("apply", "-f", "-", input=json.dumps(obj))
+    if a.wait_healthy:
+        wait_rolled_out(ns, obj, timeout)
+
+
+if __name__ == "__main__":
+    main()

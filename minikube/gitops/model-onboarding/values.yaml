@@ -1,4 +1,4 @@
-# The model onboarding pipeline (github.com/nolimitkun/model-onboarding-pipeline).
+# The model onboarding pipeline (model-onboarding-pipeline/ in this repo).
 # files/pipeline.yaml is its template as local/render.py renders it at one commit
 # (annotation onboarding.mini-platform/pipeline-commit), written by
 # scripts/pin-onboarding-pipeline.sh: change it with that script, not by hand.
