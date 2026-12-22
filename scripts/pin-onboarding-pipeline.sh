@@ -14,8 +14,9 @@
 # tool-images.json in this checkout (written by setup.sh when it builds the tool
 # images, git-ignored) pins the images.
 #
-# The template carries annotation onboarding.mini-platform/pipeline-commit=<commit>:
-# the project registry shows it and records it on each run. The script ConfigMaps are
+# The template carries annotation onboarding.mini-platform/pipeline-commit=
+# <owner>/<repo>@<commit> (the repo from origin's GitHub URL): the project registry
+# shows it, links it to that repo and records it on each run. The script ConfigMaps are
 # content-hashed and immutable; they are never pruned, so the runs submitted from an
 # older pin keep theirs.
 set -euo pipefail
@@ -32,6 +33,9 @@ git -C "$ROOT" merge-base --is-ancestor "$COMMIT" origin/main \
   || { echo "$COMMIT is not on origin/main: merge the pipeline change first, then pin it (git fetch if it just merged)" >&2; exit 1; }
 git -C "$ROOT" cat-file -e "$COMMIT:model-onboarding-pipeline/local/render.py" 2>/dev/null \
   || { echo "$COMMIT has no model-onboarding-pipeline/: it predates the pipeline's move into this repo" >&2; exit 1; }
+REPO="$(git -C "$ROOT" remote get-url origin | sed -E 's#^(https://github\.com/|git@github\.com:|ssh://git@github\.com/)##; s#\.git/?$##; s#/$##')"
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo "origin is not a GitHub repo ($REPO): the registry links the pinned commit there" >&2; exit 1; }
+STAMP="$REPO@$COMMIT"
 LOCK="$PIPELINE/local/build/tool-images.json"
 [[ -f "$LOCK" ]] || { echo "no $LOCK: run model-onboarding-pipeline/local/scripts/setup.sh (it builds and pins the tool images)" >&2; exit 1; }
 
@@ -41,9 +45,9 @@ trap cleanup EXIT
 git -C "$ROOT" worktree add --detach "$WT" "$COMMIT" >/dev/null
 mkdir -p "$WT/model-onboarding-pipeline/local/build"
 cp "$LOCK" "$WT/model-onboarding-pipeline/local/build/tool-images.json"
-PIPELINE_COMMIT="$COMMIT" "$PY" "$WT/model-onboarding-pipeline/local/render.py" >/dev/null
+PIPELINE_COMMIT="$STAMP" "$PY" "$WT/model-onboarding-pipeline/local/render.py" >/dev/null
 
-"$PY" - "$WT/model-onboarding-pipeline/local/build/onboarding.yaml" "$OUT" "$COMMIT" "$NAMESPACE" <<'PYEOF'
+"$PY" - "$WT/model-onboarding-pipeline/local/build/onboarding.yaml" "$OUT" "$STAMP" "$NAMESPACE" <<'PYEOF'
 import sys
 import yaml
 
@@ -66,5 +70,5 @@ header = (f"# model-onboarding-pipeline/ at {commit}, rendered by its local/rend
 with open(out, "w") as f:
     f.write(header)
     yaml.safe_dump_all(docs, f, sort_keys=False, width=10_000)
-print(f"{out}: {len(docs)} objects, pipeline {commit[:12]}")
+print(f"{out}: {len(docs)} objects, pipeline {commit}")
 PYEOF

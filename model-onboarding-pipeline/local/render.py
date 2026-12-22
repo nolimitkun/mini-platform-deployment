@@ -41,8 +41,11 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = Path(__file__).resolve().parent / "build" / "onboarding.yaml"
 IMAGE_LOCK = OUT.parent / "tool-images.json"
 CONFIG_NAME_LABEL = "onboarding/config-name"
-# The pipeline commit the template was rendered from. The project registry shows it and
-# records it on each run (scripts/pin-onboarding-pipeline.sh pins the rendered template by it).
+# The pipeline commit the template was rendered from, as <owner>/<repo>@<sha>. The project
+# registry shows it, links it to that repo and records it on each run
+# (scripts/pin-onboarding-pipeline.sh pins the rendered template by it). Templates pinned
+# before the pipeline moved into mini-platform-deployment carry a bare sha of the old
+# model-onboarding-pipeline repo.
 COMMIT_ANNOTATION = "onboarding.mini-platform/pipeline-commit"
 
 # One light probe per family, so every garak category still gets an ASR.
@@ -186,14 +189,23 @@ def patch_workflow(wf: dict, images=None) -> dict:
     return pin_workflow_images(wf, images or {})
 
 
+def github_repo(url: str) -> str | None:
+    """owner/name of a GitHub remote URL (https or ssh); None for any other host."""
+    m = re.fullmatch(r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)([\w.-]+/[\w.-]+?)(?:\.git)?/?", url.strip())
+    return m.group(1) if m else None
+
+
 def pipeline_commit() -> str:
-    """PIPELINE_COMMIT, or this checkout's HEAD (-dirty if the pipeline has uncommitted changes)."""
+    """PIPELINE_COMMIT, or this checkout's HEAD as <owner>/<repo>@<sha> (bare if origin isn't
+    on GitHub; -dirty if the pipeline has uncommitted changes)."""
     if os.environ.get("PIPELINE_COMMIT"):
         return os.environ["PIPELINE_COMMIT"]
     git = ["git", "-C", str(ROOT)]
     head = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     dirty = subprocess.run([*git, "diff", "--quiet", "HEAD", "--", "."]).returncode != 0
-    return head + ("-dirty" if dirty else "")
+    origin = subprocess.run([*git, "remote", "get-url", "origin"], capture_output=True, text=True).stdout
+    repo = github_repo(origin)
+    return (f"{repo}@" if repo else "") + head + ("-dirty" if dirty else "")
 
 
 def patch_documents(docs: list, images: dict, commit: str | None = None) -> list:

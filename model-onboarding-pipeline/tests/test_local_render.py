@@ -39,7 +39,19 @@ def test_the_template_says_which_pipeline_commit_it_was_rendered_from(monkeypatc
     assert lr.pipeline_commit() == "pinned"
     monkeypatch.delenv("PIPELINE_COMMIT")
     head = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True).strip()
-    assert lr.pipeline_commit().startswith(head)
+    assert head in lr.pipeline_commit()
+
+
+@pytest.mark.parametrize("url,repo", [
+    ("https://github.com/nolimitkun/mini-platform-deployment.git", "nolimitkun/mini-platform-deployment"),
+    ("https://github.com/nolimitkun/mini-platform-deployment", "nolimitkun/mini-platform-deployment"),
+    ("git@github.com:nolimitkun/mini-platform-deployment.git\n", "nolimitkun/mini-platform-deployment"),
+    ("ssh://git@github.com/a/b.c.git", "a/b.c"),
+    ("http://git-source/repos/mini-platform-deployment", None),
+    ("", None),
+])
+def test_the_commit_names_its_github_repo(url, repo):
+    assert lr.github_repo(url) == repo
 
 
 def test_overlay_pins_tool_images_and_keeps_runtime_parameter_images(monkeypatch):
